@@ -972,20 +972,104 @@ cursor:pointer}button:hover{filter:brightness(1.12)}
 button.secondary{background:var(--panel2);color:var(--text);
 border:1px solid var(--line)}button.danger{background:#be123c;color:#fff}
 button:disabled{opacity:.55;cursor:wait}
-.office{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));
-gap:12px}.room{border:1px solid var(--line);border-top:5px solid #6366f1;
-border-radius:14px;padding:12px;
-background:linear-gradient(180deg,#232c56,#1a2145)}
-.room h3{margin:0 0 10px;font-size:15px;color:#fff}
-.desk{display:flex;gap:10px;background:rgba(255,255,255,.06);
-border:1px solid rgba(255,255,255,.12);border-radius:12px;
-padding:10px;margin-bottom:9px;cursor:pointer;text-align:left;width:100%;
-color:var(--text);font-weight:400}
-.desk:hover{background:rgba(255,255,255,.11)}
-.avatar{flex:0 0 42px;height:42px;border-radius:50%;display:grid;
-place-items:center;font-weight:800;color:#fff;
-background:linear-gradient(135deg,#6366f1,#ec4899)}
-.desk .name{font-weight:700}.desk .role,.desk .task{color:var(--muted);
+.office{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));
+gap:14px}
+.room{position:relative;overflow:hidden;border:1px solid rgba(255,255,255,.18);
+border-radius:16px;padding:12px 12px 14px;
+background:linear-gradient(180deg,var(--wall) 0 58%,var(--floor) 58% 100%);
+box-shadow:inset 0 0 0 1px rgba(0,0,0,.15),0 10px 24px rgba(0,0,0,.3)}
+.room:before{content:"";position:absolute;top:34px;right:12px;width:54px;height:42px;
+border:4px solid rgba(255,255,255,.75);border-radius:6px;
+background:linear-gradient(180deg,#bae6fd,#e0f2fe 60%,#86efac);
+box-shadow:inset 25px 0 0 -23px rgba(255,255,255,.8)}
+.room:after{content:"";position:absolute;left:14px;bottom:10px;width:70px;height:16px;
+border-radius:50%;background:radial-gradient(ellipse,var(--rug) 0 55%,transparent 72%);
+opacity:.85}
+.room h3{position:relative;z-index:2;display:inline-block;margin:0 0 12px;
+font-size:15px;color:#fff;background:rgba(15,23,42,.55);padding:4px 12px;
+border-radius:999px;letter-spacing:.02em}
+.plant{position:absolute;left:10px;top:44px;z-index:1;font-size:22px;
+filter:drop-shadow(0 3px 2px rgba(0,0,0,.35))}
+.desk{position:relative;z-index:2;display:flex;gap:12px;align-items:flex-end;
+background:rgba(15,23,42,.42);border:1px solid rgba(255,255,255,.22);
+border-radius:14px;padding:10px;margin-bottom:10px;cursor:pointer;
+text-align:left;width:100%;color:var(--text);font-weight:400;
+backdrop-filter:blur(2px)}
+.desk:hover{background:rgba(15,23,42,.58);transform:translateY(-1px)}
+.desk:focus-visible{outline:3px solid #fbbf24;outline-offset:2px}
+.person-scene{position:relative;flex:0 0 104px;height:118px}
+.bubble{position:absolute;top:0;right:2px;z-index:5;min-width:26px;height:24px;
+padding:0 6px;display:grid;place-items:center;background:#fff;color:#1e293b;
+border-radius:999px;font-size:14px;font-weight:900;
+box-shadow:0 3px 8px rgba(0,0,0,.35)}
+.bubble:after{content:"";position:absolute;left:7px;bottom:-5px;border:6px solid transparent;
+border-top-color:#fff;border-bottom:0}
+.person{position:absolute;left:8px;bottom:26px;width:58px;height:82px}
+.head{position:absolute;left:13px;top:0;width:34px;height:38px;border-radius:46% 46% 48% 48%;
+background:var(--skin);box-shadow:inset -5px -4px 0 rgba(0,0,0,.08)}
+.head:before,.head:after{content:"";position:absolute;top:19px;width:4px;height:5px;
+border-radius:50%;background:#1f2937}
+.head:before{left:9px}.head:after{right:9px}
+.smile{position:absolute;left:12px;top:25px;width:11px;height:7px;
+border-bottom:2px solid #7c2d12;border-radius:50%}
+.hair{position:absolute;left:11px;top:-3px;width:38px;height:18px;
+background:var(--hair);border-radius:50% 50% 38% 38%}
+.hair-long{height:42px;width:42px;left:9px;border-radius:48% 48% 30% 30%;
+box-shadow:inset 0 -24px 0 -8px var(--hair)}
+.hair-bun:before{content:"";position:absolute;left:13px;top:-10px;width:14px;height:14px;
+border-radius:50%;background:var(--hair)}
+.hair-curly{height:22px;border-radius:50%;
+box-shadow:-9px 3px 0 -3px var(--hair),9px 3px 0 -3px var(--hair),0 -6px 0 -2px var(--hair)}
+.hair-flat{height:11px;border-radius:60% 60% 20% 20%}
+.hair-bald{display:none}
+.body{position:absolute;left:7px;top:36px;width:46px;height:42px;
+background:linear-gradient(180deg,var(--shirt),var(--shirt2));
+border-radius:18px 18px 8px 8px;box-shadow:inset -7px 0 0 rgba(0,0,0,.14)}
+.body:before{content:"";position:absolute;left:17px;top:0;border:6px solid transparent;
+border-top-color:rgba(255,255,255,.85)}
+.arm{position:absolute;top:42px;width:13px;height:36px;border-radius:999px;
+background:var(--shirt);transform-origin:top center;z-index:3}
+.arm.left{left:0;transform:rotate(38deg)}
+.arm.right{right:0;transform:rotate(-38deg)}
+.arm:after{content:"";position:absolute;left:1px;bottom:-7px;width:11px;height:11px;
+border-radius:50%;background:var(--skin)}
+.desk-top{position:absolute;left:0;right:0;bottom:8px;height:24px;z-index:4;
+background:linear-gradient(180deg,#b45309,#92400e);border-radius:5px 5px 8px 8px;
+box-shadow:0 5px 0 #78350f}
+.monitor{position:absolute;right:8px;bottom:17px;width:42px;height:30px;
+background:#0f172a;border:3px solid #334155;border-radius:5px;overflow:hidden}
+.monitor:before{content:"";position:absolute;inset:3px;
+background:repeating-linear-gradient(180deg,#38bdf8 0 3px,transparent 3px 7px),
+linear-gradient(135deg,#1e3a8a,#0f766e);opacity:.9}
+.monitor:after{content:"";position:absolute;left:15px;bottom:-8px;width:8px;height:7px;
+background:#334155}
+.keyboard{position:absolute;left:34px;bottom:19px;width:34px;height:7px;border-radius:3px;
+background:repeating-linear-gradient(90deg,#e2e8f0 0 4px,#94a3b8 4px 6px)}
+.mug{position:absolute;left:7px;bottom:19px;width:13px;height:12px;border-radius:2px 2px 5px 5px;
+background:#f43f5e}.mug:after{content:"";position:absolute;right:-6px;top:2px;width:7px;height:7px;
+border:2px solid #f43f5e;border-left:0;border-radius:50%}
+.nameplate{position:absolute;left:8px;bottom:2px;z-index:5;background:#fef3c7;color:#78350f;
+font-size:10px;font-weight:900;padding:1px 6px;border-radius:4px;letter-spacing:.05em}
+.status-working .arm.left{animation:type-left .28s ease-in-out infinite alternate}
+.status-working .arm.right{animation:type-right .28s ease-in-out infinite alternate}
+.status-working .head{animation:bob 1.1s ease-in-out infinite}
+.status-working .bubble{animation:bubble-pop 1s ease-in-out infinite}
+.status-idle .person{animation:breathe 2.6s ease-in-out infinite}
+.status-idle .mug:before{content:"~";position:absolute;left:2px;top:-15px;color:#fff;
+font-weight:900;animation:steam 1.6s ease-in-out infinite}
+.status-waiting .arm.right{transform:rotate(-155deg)}
+.status-waiting .bubble{background:#fbbf24;animation:bubble-pop .7s ease-in-out infinite}
+.status-done .bubble{background:#22c55e;color:#fff}
+.status-failed .bubble{background:#ef4444;color:#fff}
+.status-failed .head{transform:rotate(-6deg)}
+@keyframes type-left{from{transform:rotate(30deg)}to{transform:rotate(48deg)}}
+@keyframes type-right{from{transform:rotate(-48deg)}to{transform:rotate(-30deg)}}
+@keyframes bob{0%,100%{transform:translateY(0)}50%{transform:translateY(2px)}}
+@keyframes breathe{0%,100%{transform:translateY(0)}50%{transform:translateY(-2px)}}
+@keyframes steam{0%{opacity:0;transform:translateY(3px)}50%{opacity:1}100%{opacity:0;transform:translateY(-4px)}}
+@keyframes bubble-pop{0%,100%{transform:scale(1)}50%{transform:scale(1.14)}}
+@media(prefers-reduced-motion:reduce){.person,.arm,.head,.bubble,.mug:before{animation:none!important}}
+.desk .name{font-weight:700}.desk .role,.desk .task{color:#e2e8f0;
 font-size:13px;margin-top:2px;overflow-wrap:anywhere}
 .pill{display:inline-block;border-radius:999px;padding:2px 9px;
 font-size:11px;font-weight:800;text-transform:uppercase;margin-top:5px}
@@ -1087,30 +1171,59 @@ const none=el("option","","No pack");none.value="";packSel.append(none);
 state.packs.forEach(p=>{const o=el("option","",p.name+(p.enabled?" (enabled)":""));
 o.value=p.id;packSel.append(o)});packSel.value=oldPack;
 const office=$("office");office.replaceChildren();
-const palette=[["#6366f1","#ec4899"],["#0ea5e9","#22d3ee"],
-["#f59e0b","#ef4444"],["#10b981","#84cc16"],["#8b5cf6","#d946ef"],
-["#f43f5e","#fb923c"],["#14b8a6","#38bdf8"],["#eab308","#f97316"],
-["#3b82f6","#8b5cf6"],["#ec4899","#f43f5e"]];
+const palette=[["#6366f1","#ec4899","#312e81","#78350f","#ec4899"],
+["#0ea5e9","#22d3ee","#0c4a6e","#713f12","#22d3ee"],
+["#f59e0b","#ef4444","#7c2d12","#451a03","#fbbf24"],
+["#10b981","#84cc16","#14532d","#3f2d20","#a3e635"],
+["#8b5cf6","#d946ef","#581c87","#500724","#e879f9"],
+["#f43f5e","#fb923c","#881337","#431407","#fb7185"],
+["#14b8a6","#38bdf8","#134e4a","#292524","#2dd4bf"],
+["#eab308","#f97316","#713f12","#422006","#facc15"],
+["#3b82f6","#8b5cf6","#1e3a8a","#312e81","#93c5fd"],
+["#ec4899","#f43f5e","#831843","#4a044e","#f9a8d4"]];
+const skins=["#f6cfae","#e8b48c","#c68642","#8d5524","#5c3a21","#ffd9b3"];
+const hairs=["#1f2937","#3b2314","#6b4423","#b45309","#d6c08a","#9ca3af","#7c3aed","#0f766e"];
+const hairStyles=["hair-short","hair-long","hair-bun","hair-curly","hair-flat","hair-bald"];
+const bubbles={working:"···",idle:"☕","waiting approval":"!",waiting:"!",
+done:"✓",failed:"⚠",queued:"…"};
+function personScene(a,cols,seed){
+const st=statusClass(a.status);
+const scene=el("div","person-scene status-"+st);
+scene.setAttribute("aria-hidden","true");
+const bubble=el("div","bubble",bubbles[a.status]||bubbles[st]||"·");
+const person=el("div","person");
+person.style.setProperty("--skin",skins[seed%skins.length]);
+person.style.setProperty("--hair",hairs[(seed*3+1)%hairs.length]);
+person.style.setProperty("--shirt",cols[0]);
+person.style.setProperty("--shirt2",cols[1]);
+const head=el("div","head");
+head.append(el("div","hair "+hairStyles[seed%hairStyles.length]),
+el("div","smile"));
+person.append(head,el("div","body"),el("div","arm left"),el("div","arm right"));
+const deskTop=el("div","desk-top");
+deskTop.append(el("div","monitor"),el("div","keyboard"),el("div","mug"));
+scene.append(bubble,person,deskTop,el("div","nameplate",a.id));
+return scene}
 state.departments.forEach((dept,di)=>{const room=el("div","room");
 const cols=palette[di%palette.length];
-room.style.borderTopColor=cols[0];
-room.style.background="linear-gradient(180deg,"+cols[0]+"33,#1a2145 55%)";
-const heading=el("h3","",dept);heading.style.color="#fff";
-room.append(heading);
-state.agents.filter(a=>a.department===dept).forEach(a=>{
+room.style.setProperty("--wall",cols[2]);
+room.style.setProperty("--floor",cols[3]);
+room.style.setProperty("--rug",cols[4]);
+const heading=el("h3","",dept);
+const plant=el("div","plant","🪴");plant.setAttribute("aria-hidden","true");
+room.append(heading,plant);
+state.agents.filter(a=>a.department===dept).forEach((a,ai)=>{
 const desk=el("button","desk");desk.type="button";
 desk.title="Select "+a.id;
+desk.setAttribute("aria-label","Select "+a.id+" "+a.name+", "+a.status);
 desk.onclick=()=>{agentSel.value=a.id;$("prompt").focus()};
-const initials=a.name.split(/[^A-Za-z]+/).filter(Boolean).slice(0,2)
-.map(w=>w[0]).join("").toUpperCase()||a.id;
 const body=el("div");body.append(el("div","name",a.id+" · "+a.name),
 el("div","role",a.role||a.name));
 if(a.current_task)body.append(el("div","task","Now: #"+a.current_task.id+
 " "+a.current_task.prompt));
 body.append(el("span","pill "+statusClass(a.status),a.status));
-const avatar=el("div","avatar",initials);
-avatar.style.background="linear-gradient(135deg,"+cols[0]+","+cols[1]+")";
-desk.append(avatar,body);room.append(desk)});
+desk.append(personScene(a,cols,di*2+ai+ (a.id.charCodeAt(0)%5)),body);
+room.append(desk)});
 office.append(room)});
 const chat=$("chat");chat.replaceChildren();
 if(!state.messages.length)chat.append(el("div","small","No messages yet. Send a prompt to start the team."));

@@ -1800,6 +1800,43 @@ class ActionExecutorTests(unittest.TestCase):
             self.assertIn("palette", dashboard.DASHBOARD_HTML)
             self.assertIn("Action log", dashboard.DASHBOARD_HTML)
 
+    def test_dashboard_agents_are_humans_at_desks(self):
+        html = dashboard.DASHBOARD_HTML
+        # Person at a desk: head/hair/body/arms, monitor, name plate.
+        for marker in ("person-scene", "personScene", '"head"',
+                       '"body"', "arm left", "arm right", "desk-top",
+                       "monitor", "keyboard", "mug", "nameplate",
+                       "bubble", "plant"):
+            self.assertIn(marker, html)
+        # Varied people: skin tones, hair colours and styles.
+        for marker in ("skins", "hairs", "hair-long", "hair-bun",
+                       "hair-curly", "hair-bald", "--skin", "--hair",
+                       "--shirt"):
+            self.assertIn(marker, html)
+        # Status behaviour: typing, coffee, raised hand, check, warn.
+        for marker in ("status-working", "type-left", "type-right",
+                       "status-idle", "steam", "status-waiting",
+                       "rotate(-155deg)", "status-done", "status-failed",
+                       "✓", "⚠", "☕"):
+            self.assertIn(marker, html)
+        # Colourful rooms: wall/floor/rug per department, window.
+        for marker in ("--wall", "--floor", "--rug", ".room:before",
+                       ".room:after"):
+            self.assertIn(marker, html)
+        # No external assets; clicking a desk still selects the agent;
+        # user text still goes through textContent.
+        self.assertNotIn("http://", html.split("<script>")[0]
+                         .replace("http://127.0.0.1", ""))
+        self.assertNotIn("https://", html)
+        self.assertIn("desk.onclick", html)
+        self.assertIn("n.textContent=text", html)
+        self.assertIn("prefers-reduced-motion", html)
+
+    def test_action_prompt_demands_substantial_change(self):
+        self.assertIn("substantial, complete, visible change",
+                      actions.ACTION_SYSTEM)
+        self.assertIn("one-line token edit", actions.ACTION_SYSTEM)
+
     def test_large_file_context_stays_under_budget(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = self.make_workspace(tmp)

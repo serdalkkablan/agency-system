@@ -138,10 +138,14 @@ works offline; only model calls and web research need the network.
 
 What you see and control:
 
-- **Office floor:** all 10 departments as rooms, all 20 agents at
-  desks with avatar initials, name, role, live status (idle,
-  working, waiting approval, done, failed), and current task.
-  Clicking a desk selects that agent.
+- **Office floor:** all 10 departments as colourful rooms (own
+  wall/floor colours, window, plant, rug), all 20 agents as people
+  at desks: varied skin tones and hair, department-colour shirt,
+  monitor, keyboard, coffee mug, name plate. Status shows in the
+  person: working types with a thought bubble, idle sips coffee,
+  waiting approval raises a hand, done gets a check, failed a
+  warning. Name, role, live status, and current task sit beside
+  each desk. Clicking a desk selects that agent.
 - **Prompt control:** type an instruction, pick an agent and/or a
   pack, submit. The task runs automatically in a background worker
   through the same provider auto-switch, cache, and usage logging

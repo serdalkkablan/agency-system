@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Dashboard office floor: agents are people at desks (varied skin/hair, department-colour shirts, monitor, name plate, status bubbles and animations: typing, coffee, raised hand, check, warning) in colourful department rooms with windows, plants and rugs. Action prompt now demands substantial complete changes for visual/improve/build requests, not one-line token edits.
+
 - Provider resilience after a live all-providers-busy failure
   (OpenRouter 429, Groq empty, Gemini 429, OpenAI 429): per-provider
   model fallback chains in `config.json` (`model_fallbacks` per
