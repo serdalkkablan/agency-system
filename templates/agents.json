@@ -1,102 +1,122 @@
 [
-    {
-        "department": "Coding",
-        "id": "C1",
-        "name": "Bug reproduction harness"
-    },
-    {
-        "department": "Coding",
-        "id": "C2",
-        "name": "Pull request review"
-    },
-    {
-        "department": "Research",
-        "id": "R1",
-        "name": "Competitor scan"
-    },
-    {
-        "department": "Research",
-        "id": "R2",
-        "name": "Job listing research"
-    },
-    {
-        "department": "Writing",
-        "id": "W1",
-        "name": "Store listing / landing copy"
-    },
-    {
-        "department": "Writing",
-        "id": "W2",
-        "name": "Application letter draft"
-    },
-    {
-        "department": "Operations",
-        "id": "O1",
-        "name": "Application / task tracker update"
-    },
-    {
-        "department": "Operations",
-        "id": "O2",
-        "name": "Meeting / message summary"
-    },
-    {
-        "department": "Sales",
-        "id": "S1",
-        "name": "Outreach draft set"
-    },
-    {
-        "department": "Sales",
-        "id": "S2",
-        "name": "Lead list builder"
-    },
-    {
-        "department": "Support",
-        "id": "U1",
-        "name": "Support reply drafts"
-    },
-    {
-        "department": "Support",
-        "id": "U2",
-        "name": "Feedback triage"
-    },
-    {
-        "department": "Data",
-        "id": "D1",
-        "name": "Table cleanup and summary"
-    },
-    {
-        "department": "Data",
-        "id": "D2",
-        "name": "Metrics snapshot"
-    },
-    {
-        "department": "Security",
-        "id": "X1",
-        "name": "Secrets and dependency audit"
-    },
-    {
-        "department": "Security",
-        "id": "X2",
-        "name": "Injection test"
-    },
-    {
-        "department": "Planning",
-        "id": "P1",
-        "name": "Work breakdown"
-    },
-    {
-        "department": "Planning",
-        "id": "P2",
-        "name": "Option comparison"
-    },
-    {
-        "department": "Personal work",
-        "id": "L1",
-        "name": "Opportunity scan"
-    },
-    {
-        "department": "Personal work",
-        "id": "L2",
-        "name": "Application pack preparation"
-    }
+  {
+    "department": "Coding",
+    "id": "C1",
+    "name": "Bug reproduction harness",
+    "tier": "large"
+  },
+  {
+    "department": "Coding",
+    "id": "C2",
+    "name": "Pull request review",
+    "tier": "large"
+  },
+  {
+    "department": "Research",
+    "id": "R1",
+    "name": "Competitor scan",
+    "tier": "large"
+  },
+  {
+    "department": "Research",
+    "id": "R2",
+    "name": "Job listing research",
+    "tier": "small"
+  },
+  {
+    "department": "Writing",
+    "id": "W1",
+    "name": "Store listing / landing copy",
+    "tier": "large"
+  },
+  {
+    "department": "Writing",
+    "id": "W2",
+    "name": "Application letter draft",
+    "tier": "large"
+  },
+  {
+    "department": "Operations",
+    "id": "O1",
+    "name": "Application / task tracker update",
+    "tier": "small"
+  },
+  {
+    "department": "Operations",
+    "id": "O2",
+    "name": "Meeting / message summary",
+    "tier": "small"
+  },
+  {
+    "department": "Sales",
+    "id": "S1",
+    "name": "Outreach draft set",
+    "tier": "large"
+  },
+  {
+    "department": "Sales",
+    "id": "S2",
+    "name": "Lead list builder",
+    "tier": "small"
+  },
+  {
+    "department": "Support",
+    "id": "U1",
+    "name": "Support reply drafts",
+    "tier": "large"
+  },
+  {
+    "department": "Support",
+    "id": "U2",
+    "name": "Feedback triage",
+    "tier": "small"
+  },
+  {
+    "department": "Data",
+    "id": "D1",
+    "name": "Table cleanup and summary",
+    "tier": "small"
+  },
+  {
+    "department": "Data",
+    "id": "D2",
+    "name": "Metrics snapshot",
+    "tier": "small"
+  },
+  {
+    "department": "Security",
+    "id": "X1",
+    "name": "Secrets and dependency audit",
+    "tier": "small"
+  },
+  {
+    "department": "Security",
+    "id": "X2",
+    "name": "Injection test",
+    "tier": "small"
+  },
+  {
+    "department": "Planning",
+    "id": "P1",
+    "name": "Work breakdown",
+    "tier": "large"
+  },
+  {
+    "department": "Planning",
+    "id": "P2",
+    "name": "Option comparison",
+    "tier": "large"
+  },
+  {
+    "department": "Personal work",
+    "id": "L1",
+    "name": "Opportunity scan",
+    "tier": "small"
+  },
+  {
+    "department": "Personal work",
+    "id": "L2",
+    "name": "Application pack preparation",
+    "tier": "large"
+  }
 ]

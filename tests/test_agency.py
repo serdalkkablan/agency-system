@@ -25,7 +25,9 @@ def make_root(tmp):
 class FakeResponse:
     def __init__(self, text):
         self._body = json.dumps(
-            {"choices": [{"message": {"content": text}}]}).encode()
+            {"choices": [{"message": {"content": text}}],
+             "usage": {"prompt_tokens": 10, "completion_tokens": 5,
+                       "total_tokens": 15}}).encode()
 
     def read(self):
         return self._body
@@ -152,6 +154,96 @@ class DryRunTests(unittest.TestCase):
             self.assertNotIn("Injection test", contract)
             agents = agency.load_agents(root)
             self.assertEqual(len(agents), 20)
+
+
+class TokenSavingTests(unittest.TestCase):
+    def run_cli(self, root, argv, env=None):
+        out = io.StringIO()
+        with mock.patch.dict("os.environ", env or {}, clear=True), \
+                mock.patch("sys.stdout", out):
+            code = agency.main(argv, root=root)
+        return code, out.getvalue()
+
+    def test_cache_hit_makes_no_second_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            config = agency.load_config(root)
+            config["provider_order"] = ["groq"]
+            agency.save_config(config, root)
+            calls = []
+
+            def opener(request, timeout=None):
+                calls.append(request)
+                return FakeResponse("cached answer")
+
+            env = {"GROQ_API_KEY": "test-key"}
+            with mock.patch("urllib.request.urlopen", opener):
+                code1, out1 = self.run_cli(
+                    root, ["run", "--agent", "R2", "--input", "role: x"], env)
+                code2, out2 = self.run_cli(
+                    root, ["run", "--agent", "R2", "--input", "role: x"], env)
+            self.assertEqual((code1, code2), (0, 0))
+            self.assertEqual(len(calls), 1)
+            self.assertIn("Cache hit, 0 tokens", out2)
+
+    def test_compact_prompt_shorter_than_full(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            compact = agency.build_agent_prompt("R2", "x", root, compact=True)
+            full = agency.build_agent_prompt("R2", "x", root, compact=False)
+            self.assertLess(len(compact), len(full))
+            self.assertIn("INJECTION_ATTEMPTS", compact)
+            self.assertNotIn("FAILURE CHECK", compact)
+
+    def test_max_tokens_sent_and_tier_selects_small_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            config = agency.load_config(root)
+            config["provider_order"] = ["groq"]
+            agency.save_config(config, root)
+            bodies = []
+
+            def opener(request, timeout=None):
+                bodies.append(json.loads(request.data.decode()))
+                return FakeResponse("ok")
+
+            with mock.patch("urllib.request.urlopen", opener):
+                code, _ = self.run_cli(
+                    root, ["run", "--agent", "R2", "--input", "x"],
+                    {"GROQ_API_KEY": "test-key"})
+            self.assertEqual(code, 0)
+            self.assertEqual(bodies[0]["max_tokens"], 600)
+            self.assertEqual(bodies[0]["model"], "openai/gpt-oss-20b")
+
+    def test_usage_log_written_without_input_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            config = agency.load_config(root)
+            config["provider_order"] = ["groq"]
+            agency.save_config(config, root)
+            secret_input = "unique-input-text-12345"
+            with mock.patch("urllib.request.urlopen",
+                            lambda req, timeout=None: FakeResponse("ok")):
+                code, _ = self.run_cli(
+                    root, ["run", "--agent", "W1", "--input", secret_input],
+                    {"GROQ_API_KEY": "test-key"})
+            self.assertEqual(code, 0)
+            log = (root / ".agency-usage.jsonl").read_text()
+            self.assertNotIn(secret_input, log)
+            self.assertNotIn("test-key", log)
+            rows = agency.read_usage(root)
+            self.assertEqual(rows[0]["agent"], "W1")
+            self.assertEqual(rows[0]["usage"]["total_tokens"], 15)
+            self.assertFalse(rows[0]["cached"])
+
+    def test_html_trimming(self):
+        raw = ("<html><head><style>body{}</style>"
+               "<script>alert(1)</script></head>"
+               "<body><h1>Job &amp; City</h1><p>Pay: 2000</p></body></html>")
+        text = agency.strip_html(raw)
+        self.assertEqual(text, "Job & City Pay: 2000")
+        self.assertNotIn("alert", text)
+
 
 
 if __name__ == "__main__":

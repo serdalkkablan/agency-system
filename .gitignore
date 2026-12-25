@@ -2,3 +2,5 @@
 .agency-state.json
 __pycache__/
 *.pyc
+.agency-cache.json
+.agency-usage.jsonl

@@ -69,6 +69,51 @@ not promises: check each provider's own page for current models,
 limits, and terms before relying on them. Any OpenAI-compatible
 endpoint can be added by editing `config.json`.
 
+## Token saving
+
+Token-saving mode is on by default (`token_saving` in `config.json`).
+The rules, in order of impact:
+
+- **Code before model.** Downloading, HTML stripping, extracting
+  fields, and deduplication are plain code and cost zero tokens.
+  The model only runs where a decision is needed.
+- **Extracted data, not raw pages.** A raw listing page can be
+  ~10,000 tokens; title, employer, city, pay, and deadline extracted
+  from it are ~200. `--input-file page.html` strips tags, scripts,
+  and styles and reports chars before/after. Input is also capped
+  (`max_input_chars`, default 12,000) with a truncation note.
+- **Compact contracts.** Runs send a short shared-rules block plus
+  only the selected agent's contract, trimmed. `--full` sends the
+  full contract and full shared rules with no output cap.
+- **Small vs large models.** Agents have a `tier` in
+  `templates/agents.json`: small for classification, extraction,
+  triage, and summaries; large for writing, planning, and review.
+  Each provider has `model_small` and `model_large` in `config.json`.
+- **Output caps.** `max_tokens` is sent on every call: default 600
+  (small tier) and 1,500 (large), overridable per agent with
+  `max_output_tokens` in `agents.json`.
+- **Exact-match cache.** Identical agent + prompt runs return from
+  `.agency-cache.json` (gitignored) with `Cache hit, 0 tokens` and
+  no provider call. `--no-cache` bypasses. Errors are never cached.
+- **Usage report.** Every real call and cache hit appends to
+  `.agency-usage.jsonl` (gitignored): timestamp, agent, provider,
+  model, prompt size, provider usage when returned. Inputs, outputs,
+  and keys are never logged.
+
+```bash
+python3 agency.py usage report
+python3 agency.py run --agent R2 --input-file listing.html
+python3 agency.py run --agent W2 --input "..." --full
+```
+
+Estimate, not a measurement: scanning 25 listings the naive way
+(raw page + full contract per listing) can cost ~300,000 tokens.
+With extraction in code, compact contracts, and only promising
+candidates reaching the model, the same scan can land around
+15,000–25,000 tokens. On free tiers that is roughly the difference
+between one scan a day and ten. Measure your own runs with
+`usage report` instead of trusting any estimate, including this one.
+
 ## Packs
 
 A pack is a folder in `packs/` with a `pack.json` manifest:
@@ -112,8 +157,8 @@ stop conditions, output shape, and a failure check. A prompt like
 ## Project structure
 
 ```
-agency.py                  CLI: setup, providers, run
-config.json                provider order, models, cooldown, enabled packs
+agency.py                  CLI: setup, providers, run, usage
+config.json                provider order, small/large models, token saving, packs
 .env.example               key names, empty values
 templates/
   core-library.md          20 agent contracts
