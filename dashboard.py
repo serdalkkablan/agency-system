@@ -37,6 +37,11 @@ RESEARCH_AGENTS = {"R1", "R2", "L1", "S2"}
 STATE_FILENAME = ".agency-dashboard.json"
 MAX_BODY_BYTES = 65536
 MAX_PROMPT_CHARS = 8000
+# A task that fails only with rate-limit/empty/timeout provider
+# errors is requeued after this delay, up to this many attempts in
+# total, instead of failing on the first busy minute.
+MAX_TASK_ATTEMPTS = 3
+RETRY_DELAY_SECONDS = 60
 
 # Critical-action classifier. Intent matters, not topic words:
 # "summarize the launch plan", "draft a post about X", and "review
@@ -286,6 +291,8 @@ class DashboardStore:
                 "action_task": bool(action_task),
                 "action_log": [],
                 "files_changed": [],
+                "attempts": 0,
+                "retry_at": None,
                 "created_at": _now_iso(),
                 "updated_at": _now_iso(),
             }
@@ -399,7 +406,8 @@ class DashboardApp:
 
     def __init__(self, root=agency.ROOT, env=None, opener=None,
                  search_fn=None, fetch_fn=None, workspace=None,
-                 action_model_fn=None):
+                 action_model_fn=None,
+                 retry_delay_seconds=RETRY_DELAY_SECONDS):
         self.root = Path(root)
         # Sandbox root for action tasks; default is the system
         # folder itself, which is what makes self-improvement work.
@@ -413,6 +421,9 @@ class DashboardApp:
         self.queue = queue.Queue()
         self.worker = None
         self._stop = threading.Event()
+        self.retry_delay_seconds = retry_delay_seconds
+        self._timers = set()
+        self._timers_lock = threading.Lock()
 
     # ----- lifecycle -----
     def start(self):
@@ -432,9 +443,31 @@ class DashboardApp:
 
     def stop(self):
         self._stop.set()
+        with self._timers_lock:
+            timers = list(self._timers)
+            self._timers.clear()
+        for timer in timers:
+            timer.cancel()
         self.queue.put(None)
         if self.worker:
             self.worker.join(timeout=5)
+
+    def _schedule_retry(self, task_id, delay):
+        """Requeue a task after `delay` seconds without blocking."""
+        if self._stop.is_set():
+            return
+
+        def fire():
+            with self._timers_lock:
+                self._timers.discard(timer)
+            if not self._stop.is_set():
+                self.queue.put(task_id)
+
+        timer = threading.Timer(max(0.0, delay), fire)
+        timer.daemon = True
+        with self._timers_lock:
+            self._timers.add(timer)
+        timer.start()
 
     def _worker_loop(self):
         while not self._stop.is_set():
@@ -442,7 +475,21 @@ class DashboardApp:
             try:
                 if task_id is None:
                     return
-                self.run_task(task_id)
+                task = self.store.get_task(task_id)
+                retry_at = (task or {}).get("retry_at")
+                if task and task["status"] == "queued" and retry_at:
+                    remaining = retry_at - time.time()
+                    if remaining > 0:
+                        # Waiting out a rate limit; other tasks
+                        # must not block behind this one.
+                        self._schedule_retry(task_id, remaining)
+                        continue
+                updated = self.run_task(task_id)
+                if updated and updated.get("status") == "queued" \
+                        and updated.get("retry_at"):
+                    self._schedule_retry(
+                        task_id,
+                        updated["retry_at"] - time.time())
             except Exception as exc:  # worker must survive one bad task
                 try:
                     self.store.update_task(
@@ -455,10 +502,12 @@ class DashboardApp:
                 self.queue.task_done()
 
     def wait_idle(self, timeout=30):
-        """Test/smoke helper: wait until the queue drains."""
+        """Test/smoke helper: wait until queue and retries drain."""
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if self.queue.unfinished_tasks == 0:
+            with self._timers_lock:
+                pending_timers = len(self._timers)
+            if self.queue.unfinished_tasks == 0 and not pending_timers:
                 return True
             time.sleep(0.02)
         return False
@@ -564,14 +613,48 @@ class DashboardApp:
                       "provider": "", "model": "", "cached": False,
                       "error": str(exc)}
         if not result["ok"]:
+            attempts = int(task.get("attempts") or 0) + 1
+            if agency.transient_only(result.get("error_categories")) \
+                    and attempts < MAX_TASK_ATTEMPTS:
+                # Every provider that answered was rate-limited,
+                # empty, or timed out. That clears on its own, so
+                # wait and retry instead of failing the task.
+                retry_at = time.time() + self.retry_delay_seconds
+                updated = self.store.update_task(
+                    task_id, status="queued", attempts=attempts,
+                    retry_at=retry_at,
+                    error=result["error"] or "failed",
+                    result=result.get("text", ""),
+                    action_log=result.get("action_log", []),
+                    files_changed=result.get("files_changed", []),
+                    next_step=(
+                        f"Providers busy (rate-limit/empty/timeout). "
+                        f"Automatic retry {attempts + 1}/"
+                        f"{MAX_TASK_ATTEMPTS} in "
+                        f"~{int(self.retry_delay_seconds)}s."))
+                self.store.add_message(
+                    "system",
+                    f"Task #{task_id} waiting: all providers failed "
+                    f"with rate-limit/empty/timeout on attempt "
+                    f"{attempts}/{MAX_TASK_ATTEMPTS}. Retrying "
+                    f"automatically in "
+                    f"~{int(self.retry_delay_seconds)} seconds "
+                    f"(at {datetime.fromtimestamp(retry_at, timezone.utc).strftime('%H:%M:%S')} UTC).",
+                    task_id, agent_id)
+                return updated
             updated = self.store.update_task(
-                task_id, status="failed", error=result["error"] or "failed",
+                task_id, status="failed", attempts=attempts,
+                retry_at=None,
+                error=result["error"] or "failed",
                 result=result.get("text", ""),
                 action_log=result.get("action_log", []),
                 files_changed=result.get("files_changed", []))
             self.store.add_message(
                 "system",
-                f"Task #{task_id} failed honestly: {result['error']}",
+                f"Task #{task_id} failed honestly"
+                + (f" after {attempts} attempts"
+                   if attempts > 1 else "")
+                + f": {result['error']}",
                 task_id, agent_id)
             return updated
         text = result["text"] + result.get("warning", "")
@@ -592,6 +675,8 @@ class DashboardApp:
         output_file = self._save_output(task, text, result, status)
         updated = self.store.update_task(
             task_id, status=status, result=text,
+            attempts=int(task.get("attempts") or 0) + 1,
+            retry_at=None,
             provider=result.get("provider", ""),
             model=result.get("model", ""),
             cached=bool(result.get("cached")),
@@ -617,13 +702,18 @@ class DashboardApp:
         return updated
 
     def _execute(self, task):
+        # A scheduled retry deliberately re-tries providers that
+        # were benched for rate-limiting; without this the 60s
+        # retry would only meet our own 5-minute cooldown.
+        retrying = int(task.get("attempts") or 0) > 0
         if task.get("action_task"):
             env = agency.load_env(self.root) if self.env is None \
                 else self.env
             return actions.run_action_task(
                 task["prompt"], agent_id=task["agent_id"],
                 root=self.root, workspace=self.workspace, env=env,
-                opener=self.opener, model_fn=self.action_model_fn)
+                opener=self.opener, model_fn=self.action_model_fn,
+                ignore_cooldown=retrying)
         root = self.root
         config = agency.load_config(root)
         ts = agency.token_saving_cfg(config)
@@ -678,7 +768,7 @@ class DashboardApp:
         return agency._execute_run_result(
             root, config, ts, saving, label, agent, tier, max_tokens,
             temperature, messages, contract_hash, operator_text,
-            env=env, opener=self.opener)
+            env=env, opener=self.opener, ignore_cooldown=retrying)
 
     def _save_output(self, task, text, result, status):
         outputs = self.root / "outputs"

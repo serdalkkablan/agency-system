@@ -1015,6 +1015,45 @@ def provider_model(provider_cfg, tier="large"):
             or provider_cfg.get("model", ""))
 
 
+def provider_model_chain(provider_cfg, tier="large"):
+    """Primary model plus configured fallbacks for this tier, deduped.
+
+    `model_fallbacks` in config.json is either a per-tier mapping
+    ({"large": [...], "small": [...]}) or one flat list for both
+    tiers. A rate-limited or retired model should not waste the
+    whole provider when another model on the same key can answer.
+    """
+    fallbacks = provider_cfg.get("model_fallbacks") or []
+    if isinstance(fallbacks, dict):
+        fallbacks = fallbacks.get(tier) or []
+    chain = []
+    for model in [provider_model(provider_cfg, tier)] + list(fallbacks):
+        if model and model not in chain:
+            chain.append(model)
+    return chain
+
+
+# Failures that say "try again soon", not "this will never work".
+# The dashboard requeues tasks that fail only with these; the CLI
+# suggests a retry instead of sleeping.
+TRANSIENT_CATEGORIES = {"rate_limit", "empty", "timeout"}
+
+
+def transient_only(categories):
+    cats = {c for c in (categories or []) if c}
+    return bool(cats) and cats <= TRANSIENT_CATEGORIES
+
+
+def retry_suggestion(categories):
+    """One-line CLI hint for transient-only provider failure, or ''."""
+    if not transient_only(categories):
+        return ""
+    return ("All failures were rate-limit/empty/timeout, which "
+            "usually clear within a minute. Wait ~60 seconds and "
+            "run the same command again; the dashboard retries "
+            "automatically (max 3 attempts).")
+
+
 def provider_requires_key(provider_cfg):
     """Cloud providers need a key; local ones (Ollama, LM Studio) do not."""
     return provider_cfg.get("requires_key", True) is not False
@@ -1044,7 +1083,8 @@ def parse_retry_after(value, now=None):
 
 def call_provider(name, provider_cfg, api_key, prompt, timeout=60, opener=None,
                   tier="large", max_tokens=None, return_usage=False,
-                  messages=None, temperature=None, return_meta=False):
+                  messages=None, temperature=None, return_meta=False,
+                  model=None):
     """One OpenAI-compatible chat completions call. Returns text.
 
     Raises ProviderError for HTTP/network failures and for empty,
@@ -1055,7 +1095,7 @@ def call_provider(name, provider_cfg, api_key, prompt, timeout=60, opener=None,
     if messages is None:
         messages = [{"role": "user", "content": prompt}]
     payload_body = {
-        "model": provider_model(provider_cfg, tier),
+        "model": model or provider_model(provider_cfg, tier),
         "messages": messages,
     }
     if max_tokens:
@@ -1211,18 +1251,24 @@ def cooldown_seconds_for(exc, provider_cfg, config):
 def run_with_switch(prompt, config, env, root=ROOT, only_provider=None,
                     opener=None, now=None, tier="large", max_tokens=None,
                     on_usage=None, messages=None, temperature=None,
-                    on_attempt=None):
+                    on_attempt=None, ignore_cooldown=False):
     """Try providers in order; skip keyless cloud and cooling-down ones.
 
-    Error handling by class: 429 honours Retry-After (capped) or a
-    short cooldown; 5xx/timeout retries once on the same provider,
-    then a short cooldown; 400/401/403 are loud config errors with no
-    cooldown; unreachable local servers cool down briefly; empty,
-    refusal, and still-truncated answers switch without caching.
-    Truncation retries once on the same provider with doubled cap.
+    Each provider walks its model fallback chain (config
+    `model_fallbacks`) before the next provider is tried: a 429,
+    empty answer, 5xx, timeout, or config error such as a retired
+    model id (400/404) moves to the next model on the same key.
+    Auth failures (401/403) stop the provider at once, since every
+    model would fail the same way. Within one model: truncation
+    retries once with doubled cap, 5xx/timeout retries once, and an
+    empty answer retries once (reasoning_effort is already low for
+    gpt-oss) before the fallback model is tried. A provider is
+    benched only when its whole chain fails; 429 honours
+    Retry-After (capped) or a short cooldown.
 
-    Returns (provider_name, model, text). Raises RuntimeError listing
-    every provider and its failure type if all fail.
+    Returns (provider_name, model, text) with the model that
+    actually answered. Raises RuntimeError listing every provider
+    and its failure type if all fail.
     """
     now = time.time() if now is None else now
     state = load_state(root)
@@ -1241,47 +1287,77 @@ def run_with_switch(prompt, config, env, root=ROOT, only_provider=None,
             failures.append(f"{name}: no API key set ({cfg.get('env_key')})")
             continue
         until = cooldowns.get(name, 0)
-        if until > now and not only_provider:
+        if until > now and not only_provider and not ignore_cooldown:
             minutes = int((until - now) // 60) + 1
             failures.append(f"{name}: cooling down (~{minutes} min left)")
             continue
-        model = provider_model(cfg, tier)
-        attempt_max_tokens = max_tokens
-        for attempt in range(2):
-            try:
-                text, usage = call_provider(
-                    name, cfg, key, prompt,
-                    timeout=config.get("timeout_seconds", 60), opener=opener,
-                    tier=tier, max_tokens=attempt_max_tokens,
-                    return_usage=True, messages=messages,
-                    temperature=temperature,
-                )
-                if on_attempt:
-                    on_attempt({"provider": name, "model": model,
-                                "usage": usage, "failed": False,
-                                "kind": None, "answer": text})
-                if on_usage:
-                    on_usage(name, model, usage)
-                return name, model, text
-            except ProviderError as exc:
-                if on_attempt:
-                    on_attempt({"provider": name, "model": model,
-                                "usage": exc.usage, "failed": True,
-                                "kind": exc.kind, "category": exc.category,
-                                "answer": ""})
-                if exc.category == "truncated" and attempt == 0:
-                    attempt_max_tokens = (attempt_max_tokens * 2
-                                          if attempt_max_tokens else 3000)
-                    continue
-                if exc.retry_same and attempt == 0:
-                    continue
-                failures.append(f"{name}: {exc.kind}")
-                seconds = cooldown_seconds_for(exc, cfg, config)
-                if seconds:
-                    cooldowns[name] = now + seconds
-                    state["cooldown_until"] = cooldowns
-                    save_state(state, root)
+        chain = provider_model_chain(cfg, tier)
+        provider_failure = None
+        for model in chain:
+            attempt_max_tokens = max_tokens
+            retried = set()
+            while True:
+                try:
+                    text, usage = call_provider(
+                        name, cfg, key, prompt,
+                        timeout=config.get("timeout_seconds", 60),
+                        opener=opener, tier=tier, model=model,
+                        max_tokens=attempt_max_tokens,
+                        return_usage=True, messages=messages,
+                        temperature=temperature,
+                    )
+                    if on_attempt:
+                        on_attempt({"provider": name, "model": model,
+                                    "usage": usage, "failed": False,
+                                    "kind": None, "answer": text})
+                    if on_usage:
+                        on_usage(name, model, usage)
+                    return name, model, text
+                except ProviderError as exc:
+                    if on_attempt:
+                        on_attempt({"provider": name, "model": model,
+                                    "usage": exc.usage, "failed": True,
+                                    "kind": exc.kind,
+                                    "category": exc.category,
+                                    "answer": ""})
+                    # One same-model retry each for truncation
+                    # (doubled cap), 5xx/timeout, and empty answers.
+                    if exc.category == "truncated" \
+                            and "truncated" not in retried:
+                        retried.add("truncated")
+                        attempt_max_tokens = (
+                            attempt_max_tokens * 2
+                            if attempt_max_tokens else 3000)
+                        continue
+                    if exc.retry_same and "retry_same" not in retried:
+                        retried.add("retry_same")
+                        continue
+                    if exc.category == "empty" \
+                            and "empty" not in retried:
+                        retried.add("empty")
+                        continue
+                    suffix = (f" [model {model}]"
+                              if len(chain) > 1 else "")
+                    failures.append(f"{name}: {exc.kind}{suffix}")
+                    provider_failure = exc
+                    break
+            if provider_failure is not None and \
+                    provider_failure.status in (401, 403):
+                # Bad key/permissions: every model on this provider
+                # fails the same way, so do not loop the chain.
                 break
+            if provider_failure is not None and \
+                    provider_failure.category in (
+                        "unreachable", "payment"):
+                # Server down or no balance: another model on the
+                # same endpoint cannot fix that either.
+                break
+        if provider_failure is not None:
+            seconds = cooldown_seconds_for(provider_failure, cfg, config)
+            if seconds:
+                cooldowns[name] = now + seconds
+                state["cooldown_until"] = cooldowns
+                save_state(state, root)
     raise RuntimeError(
         "All providers failed or were skipped:\n- " + "\n- ".join(failures)
     )
@@ -1330,8 +1406,11 @@ def cmd_providers(args, root):
             status = "key set" if has_key else "no key"
         if cooling:
             status += ", cooling down"
-        print(f"{i}. {name} — small {provider_model(cfg, 'small')} / "
-              f"large {provider_model(cfg, 'large')} — {status}")
+        print(f"{i}. {name} — small "
+              f"{' -> '.join(provider_model_chain(cfg, 'small'))} / "
+              f"large "
+              f"{' -> '.join(provider_model_chain(cfg, 'large'))}"
+              f" — {status}")
     return 0
 
 
@@ -1433,7 +1512,8 @@ def _execute_run(root, config, ts, saving, label, agent, tier, max_tokens,
               f"\u00b7 max_tokens {max_tokens} \u00b7 temperature {temperature}")
         for name in order:
             cfg = config.get("providers", {}).get(name, {})
-            print(f"  {name}: model {provider_model(cfg, tier)}")
+            print(f"  {name}: model "
+                  f"{' -> '.join(provider_model_chain(cfg, tier))}")
         print(f"Prompt: {len(prompt_text)} chars, "
               f"~{approx_tokens(prompt_text)} tokens")
         print("\n--- Messages ---")
@@ -1446,6 +1526,9 @@ def _execute_run(root, config, ts, saving, label, agent, tier, max_tokens,
         provider=provider, no_cache=no_cache)
     if not result["ok"]:
         print(f"Error: {result['error']}", file=sys.stderr)
+        hint = retry_suggestion(result.get("error_categories"))
+        if hint:
+            print(hint, file=sys.stderr)
         return 1
     print(result["text"] + result.get("warning", ""))
     if result.get("cached"):
@@ -1460,7 +1543,7 @@ def _execute_run(root, config, ts, saving, label, agent, tier, max_tokens,
 def _execute_run_result(root, config, ts, saving, label, agent, tier,
                         max_tokens, temperature, messages, contract_hash,
                         operator_text, provider=None, no_cache=False,
-                        env=None, opener=None):
+                        env=None, opener=None, ignore_cooldown=False):
     """Shared execution returning a dict instead of printing.
 
     Used by the CLI wrapper above and by the dashboard worker, so
@@ -1530,7 +1613,8 @@ def _execute_run_result(root, config, ts, saving, label, agent, tier,
             prompt_text, config, env, root=root,
             only_provider=provider, tier=tier,
             max_tokens=max_tokens, messages=messages,
-            temperature=temperature, on_attempt=on_attempt, opener=opener)
+            temperature=temperature, on_attempt=on_attempt, opener=opener,
+            ignore_cooldown=ignore_cooldown)
     except RuntimeError as exc:
         categories = [a.get("category") for a in attempts
                       if a.get("failed") and a.get("category")]
@@ -1956,6 +2040,10 @@ def main(argv=None, root=ROOT):
             args.input, agent_id=args.agent, root=root,
             workspace=args.workspace, provider=args.provider)
         print(result["text"])
+        if not result.get("ok"):
+            hint = retry_suggestion(result.get("error_categories"))
+            if hint:
+                print(hint, file=sys.stderr)
         if result.get("provider"):
             print(f"\n[Acted via {result['provider']} "
                   f"\u00b7 {result.get('model', '')}]")

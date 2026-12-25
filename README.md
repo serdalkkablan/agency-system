@@ -233,19 +233,35 @@ python3 agency.py serve --workspace ~/my-project
 
 Providers are tried top to bottom in `config.json` order. Cloud
 providers without a key are skipped; local providers need no key.
-Failures are classified, because one cooldown for everything wastes
-free quota:
+Each provider also has a model fallback chain (`model_fallbacks`
+per tier in `config.json`): OpenRouter large goes GLM 5.3 free ->
+Nemotron 3 Ultra free -> `openrouter/free`, Groq 120B -> 20B,
+Gemini Pro -> Flash -> Flash Lite. A failing model moves to the
+next model on the same key before the next provider is tried, and
+the answer records the model that actually replied. Failures are
+classified, because one cooldown for everything wastes free quota:
 
-- HTTP 429: honours `Retry-After` when sent (capped), otherwise a
-  short cooldown (default 5 minutes), then switches.
+- HTTP 429: next fallback model; when the whole chain is
+  rate-limited, honours `Retry-After` when sent (capped) or a
+  short cooldown (default 5 minutes), then switches provider.
 - Server error (5xx) or timeout: one quick retry on the same
-  provider, then a short cooldown and switch.
-- HTTP 400/401/403: treated as a config error (model id, key,
-  permissions), reported loudly, **no cooldown**, still switches.
+  model, then the next fallback model, then a short cooldown and
+  provider switch.
+- Empty answer: one retry on the same model, then the next
+  fallback model. Empty, refusal, or truncated answers are never
+  accepted or cached. Truncation (`finish_reason=length`) retries
+  once on the same model with a doubled output cap.
+- HTTP 400/404 (for example a retired model id): next fallback
+  model, no cooldown. HTTP 401/403 is an auth failure: the
+  provider stops at once instead of looping its chain with a bad
+  key, reported loudly, **no cooldown**, still switches provider.
 - Unreachable local server: 2-minute cooldown, then switches.
-- Empty, refusal, or truncated answers are never accepted or
-  cached. Truncation (`finish_reason=length`) retries once on the
-  same provider with a doubled output cap.
+
+If every provider fails only with rate-limit/empty/timeout, a
+dashboard task goes back to queued and retries automatically after
+60 seconds, up to 3 attempts total, with a waiting message in the
+chat; after the third failure it fails honestly. The CLI does not
+sleep: it prints the failures plus a retry suggestion.
 
 Cooldowns live in `.agency-state.json` (gitignored) and are
 configurable under `cooldowns` in `config.json`. The answer reports

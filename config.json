@@ -32,14 +32,31 @@
       "env_key": "GEMINI_API_KEY",
       "model": "gemini-pro-latest",
       "model_large": "gemini-pro-latest",
-      "model_small": "gemini-flash-lite-latest"
+      "model_small": "gemini-flash-lite-latest",
+      "model_fallbacks": {
+        "large": [
+          "gemini-flash-latest",
+          "gemini-flash-lite-latest"
+        ],
+        "small": [
+          "gemini-flash-latest"
+        ]
+      }
     },
     "groq": {
       "base_url": "https://api.groq.com/openai/v1",
       "env_key": "GROQ_API_KEY",
       "model": "openai/gpt-oss-120b",
       "model_large": "openai/gpt-oss-120b",
-      "model_small": "openai/gpt-oss-120b"
+      "model_small": "openai/gpt-oss-120b",
+      "model_fallbacks": {
+        "large": [
+          "openai/gpt-oss-20b"
+        ],
+        "small": [
+          "openai/gpt-oss-20b"
+        ]
+      }
     },
     "lmstudio": {
       "base_url": "http://localhost:1234/v1",
@@ -76,7 +93,17 @@
       "env_key": "OPENROUTER_API_KEY",
       "model": "z-ai/glm-5.3:free",
       "model_large": "z-ai/glm-5.3:free",
-      "model_small": "nvidia/nemotron-3.5-lightning:free"
+      "model_small": "nvidia/nemotron-3.5-lightning:free",
+      "model_fallbacks": {
+        "large": [
+          "nvidia/nemotron-3-ultra-550b-a55b:free",
+          "openrouter/free"
+        ],
+        "small": [
+          "google/gemma-4-31b-it:free",
+          "openrouter/free"
+        ]
+      }
     }
   },
   "timeout_seconds": 60,

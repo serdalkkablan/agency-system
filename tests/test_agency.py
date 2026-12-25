@@ -100,7 +100,9 @@ class ProviderSwitchTests(unittest.TestCase):
                 "prompt", config, env, root=root, opener=opener, now=1000.0)
             self.assertEqual(name, "openrouter")
             self.assertEqual(text, "hello from fallback")
-            self.assertEqual(len(calls), 2)
+            # Groq walks its model chain (120b -> 20b) before the
+            # provider switch, so 2 groq calls + 1 openrouter call.
+            self.assertEqual(len(calls), 3)
             state = agency.load_state(root)
             self.assertGreater(state["cooldown_until"]["groq"], 1000.0)
 
@@ -137,6 +139,239 @@ class ProviderSwitchTests(unittest.TestCase):
             self.assertIn("groq: rate-limit/quota", message)
             self.assertIn("openai: no API key set", message)
             self.assertNotIn("secret-value-xyz", message)
+
+
+class ProviderResilienceTests(unittest.TestCase):
+    """Model fallback chains + transient retry (live 2026-12-25 log:
+    openrouter 429, groq empty, gemini 429, openai 429, task failed).
+    """
+
+    def requested_models(self, calls):
+        return [json.loads(req.data.decode())["model"] for req in calls]
+
+    def test_429_then_fallback_model_same_provider_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            config = agency.load_config(root)
+            config["provider_order"] = ["openrouter", "groq"]
+            env = {"OPENROUTER_API_KEY": "k1", "GROQ_API_KEY": "k2"}
+            calls = []
+
+            def opener(request, timeout=None):
+                calls.append(request)
+                model = json.loads(request.data.decode())["model"]
+                if model == "z-ai/glm-5.3:free":
+                    raise http_error(429)
+                return FakeResponse("nemotron answer")
+
+            name, model, text = agency.run_with_switch(
+                "prompt", config, env, root=root, opener=opener,
+                now=1000.0, tier="large")
+            self.assertEqual(name, "openrouter")
+            self.assertEqual(
+                model, "nvidia/nemotron-3-ultra-550b-a55b:free")
+            self.assertEqual(text, "nemotron answer")
+            self.assertEqual(self.requested_models(calls), [
+                "z-ai/glm-5.3:free",
+                "nvidia/nemotron-3-ultra-550b-a55b:free"])
+            # Chain succeeded, so the provider is not benched.
+            self.assertNotIn(
+                "openrouter",
+                agency.load_state(root).get("cooldown_until", {}))
+
+    def test_empty_retries_same_model_then_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            config = agency.load_config(root)
+            config["provider_order"] = ["groq"]
+            calls = []
+
+            def opener(request, timeout=None):
+                calls.append(request)
+                model = json.loads(request.data.decode())["model"]
+                if model == "openai/gpt-oss-120b":
+                    return FakeResponse("   ")
+                return FakeResponse("20b answer")
+
+            name, model, text = agency.run_with_switch(
+                "prompt", config, {"GROQ_API_KEY": "k"}, root=root,
+                opener=opener, now=1000.0, tier="large")
+            self.assertEqual((name, model, text),
+                             ("groq", "openai/gpt-oss-20b", "20b answer"))
+            # Empty: one same-model retry, then the fallback model.
+            self.assertEqual(self.requested_models(calls), [
+                "openai/gpt-oss-120b", "openai/gpt-oss-120b",
+                "openai/gpt-oss-20b"])
+
+    def test_401_stops_provider_without_looping_chain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            config = agency.load_config(root)
+            config["provider_order"] = ["openrouter", "groq"]
+            env = {"OPENROUTER_API_KEY": "bad", "GROQ_API_KEY": "k2"}
+            calls = []
+
+            def opener(request, timeout=None):
+                calls.append(request)
+                if "openrouter" in request.full_url:
+                    raise http_error(401, body=b"bad key")
+                return FakeResponse("groq answer")
+
+            name, _, text = agency.run_with_switch(
+                "prompt", config, env, root=root, opener=opener,
+                now=1000.0, tier="large")
+            self.assertEqual((name, text), ("groq", "groq answer"))
+            # Exactly one openrouter call: auth failure must not
+            # walk the rest of the chain with the same bad key.
+            self.assertEqual(
+                sum("openrouter" in r.full_url for r in calls), 1)
+
+    def test_retired_model_404_tries_next_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            config = agency.load_config(root)
+            config["provider_order"] = ["gemini"]
+            calls = []
+
+            def opener(request, timeout=None):
+                calls.append(request)
+                model = json.loads(request.data.decode())["model"]
+                if model == "gemini-pro-latest":
+                    raise http_error(404, body=b"model not found")
+                return FakeResponse("flash answer")
+
+            name, model, text = agency.run_with_switch(
+                "prompt", config, {"GEMINI_API_KEY": "k"}, root=root,
+                opener=opener, now=1000.0, tier="large")
+            self.assertEqual(
+                (name, model, text),
+                ("gemini", "gemini-flash-latest", "flash answer"))
+
+    def test_config_chains_match_spec(self):
+        config = agency.load_config(REPO)
+        providers = config["providers"]
+        self.assertEqual(
+            agency.provider_model_chain(providers["openrouter"], "large"),
+            ["z-ai/glm-5.3:free",
+             "nvidia/nemotron-3-ultra-550b-a55b:free",
+             "openrouter/free"])
+        self.assertEqual(
+            agency.provider_model_chain(providers["openrouter"], "small"),
+            ["nvidia/nemotron-3.5-lightning:free",
+             "google/gemma-4-31b-it:free", "openrouter/free"])
+        self.assertEqual(
+            agency.provider_model_chain(providers["groq"], "large"),
+            ["openai/gpt-oss-120b", "openai/gpt-oss-20b"])
+        self.assertEqual(
+            agency.provider_model_chain(providers["gemini"], "large"),
+            ["gemini-pro-latest", "gemini-flash-latest",
+             "gemini-flash-lite-latest"])
+
+    def test_dashboard_requeues_transient_then_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            config = agency.load_config(root)
+            config["provider_order"] = ["groq"]
+            agency.save_config(config, root)
+            calls = []
+
+            def opener(request, timeout=None):
+                calls.append(request)
+                if len(calls) <= 2:  # both chain models 429 once
+                    raise http_error(429)
+                return FakeResponse("recovered answer")
+
+            app = dashboard.DashboardApp(
+                root, env={"GROQ_API_KEY": "test-key"}, opener=opener,
+                retry_delay_seconds=0.05)
+            app.start()
+            self.addCleanup(app.stop)
+            task = app.submit_prompt(
+                "Summarize: launch Friday", agent_id="O2")
+            self.assertTrue(app.wait_idle(10))
+            done = app.store.get_task(task["id"])
+            self.assertEqual(done["status"], "done")
+            self.assertEqual(done["attempts"], 2)
+            self.assertIsNone(done["retry_at"])
+            self.assertIn("recovered answer", done["result"])
+            messages = [m["text"] for m in app.state()["messages"]]
+            self.assertTrue(any("waiting" in m and "Retrying" in m
+                                for m in messages), messages)
+
+    def test_dashboard_retry_attempts_cap_then_fails_honestly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            config = agency.load_config(root)
+            config["provider_order"] = ["groq"]
+            agency.save_config(config, root)
+            calls = []
+
+            def opener(request, timeout=None):
+                calls.append(request)
+                raise http_error(429)
+
+            app = dashboard.DashboardApp(
+                root, env={"GROQ_API_KEY": "test-key"}, opener=opener,
+                retry_delay_seconds=0.05)
+            app.start()
+            self.addCleanup(app.stop)
+            task = app.submit_prompt(
+                "Summarize: launch Friday", agent_id="O2")
+            self.assertTrue(app.wait_idle(10))
+            failed = app.store.get_task(task["id"])
+            self.assertEqual(failed["status"], "failed")
+            self.assertEqual(failed["attempts"],
+                             dashboard.MAX_TASK_ATTEMPTS)
+            self.assertIsNone(failed["retry_at"])
+            # 3 attempts x 2 chain models, then it stops.
+            self.assertEqual(len(calls), 6)
+            messages = [m["text"] for m in app.state()["messages"]]
+            self.assertTrue(any("failed honestly after 3 attempts" in m
+                                for m in messages), messages)
+            self.assertEqual(
+                sum("waiting" in m for m in messages), 2)
+
+    def test_dashboard_non_transient_failure_not_requeued(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            config = agency.load_config(root)
+            config["provider_order"] = ["groq"]
+            agency.save_config(config, root)
+            app = dashboard.DashboardApp(
+                root, env={"GROQ_API_KEY": "bad"},
+                opener=lambda req, timeout=None: (_ for _ in ()).throw(
+                    http_error(401, body=b"bad key")),
+                retry_delay_seconds=0.05)
+            app.start()
+            self.addCleanup(app.stop)
+            task = app.submit_prompt(
+                "Summarize: launch Friday", agent_id="O2")
+            self.assertTrue(app.wait_idle(10))
+            failed = app.store.get_task(task["id"])
+            self.assertEqual(failed["status"], "failed")
+            self.assertEqual(failed["attempts"], 1)
+
+    def test_cli_transient_failure_suggests_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            config = agency.load_config(root)
+            config["provider_order"] = ["groq"]
+            agency.save_config(config, root)
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.dict(
+                    "os.environ", {"GROQ_API_KEY": "k"}, clear=True), \
+                    mock.patch("sys.stdout", out), \
+                    mock.patch("sys.stderr", err), \
+                    mock.patch(
+                        "urllib.request.urlopen",
+                        lambda req, timeout=None: (_ for _ in ()).throw(
+                            http_error(429))):
+                code = agency.main(
+                    ["run", "--agent", "O2", "--input", "x",
+                     "--allow-placeholders"], root=root)
+            self.assertEqual(code, 1)
+            self.assertIn("rate-limit", err.getvalue())
+            self.assertIn("Wait ~60 seconds", err.getvalue())
 
 
 class LocalProviderTests(unittest.TestCase):
@@ -529,7 +764,9 @@ class QuickWinTests(unittest.TestCase):
             name, _, _ = agency.run_with_switch(
                 "p", config, env, root=root, opener=opener, now=1000.0)
             self.assertEqual(name, "openrouter")
-            self.assertEqual(sum("groq" in c for c in calls), 2)
+            # Each groq model (120b, then fallback 20b) retries a
+            # 5xx once before the provider switch: 4 groq calls.
+            self.assertEqual(sum("groq" in c for c in calls), 4)
             self.assertEqual(
                 agency.load_state(root)["cooldown_until"]["groq"],
                 1000.0 + 5 * 60)
@@ -628,14 +865,19 @@ class QuickWinTests(unittest.TestCase):
             rows = agency.read_usage(root)
             failed = [r for r in rows if r["failed"]]
             real = [r for r in rows if not r["failed"] and not r["cached"]]
-            self.assertEqual(len(failed), 1)
+            # Both groq chain models (120b, 20b) 429 before the
+            # openrouter fallback answers.
+            self.assertEqual(len(failed), 2)
             self.assertEqual(failed[0]["provider"], "groq")
+            self.assertEqual(
+                [r["model"] for r in failed],
+                ["openai/gpt-oss-120b", "openai/gpt-oss-20b"])
             self.assertEqual(len(real), 1)
             self.assertTrue(real[0]["estimated"])  # no usage returned
             self.assertGreater(real[0]["prompt_tokens"], 0)
             self.assertGreater(real[0]["completion_tokens"], 0)
             code, out, _ = self.run_cli(root, ["usage", "report"])
-            self.assertIn("1 failed attempts", out)
+            self.assertIn("2 failed attempts", out)
             self.assertIn("Failed attempts per provider", out)
             self.assertIn("estimated tokens", out)
             self.assertIn("provider-reported tokens", out)

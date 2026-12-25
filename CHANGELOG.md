@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Provider resilience after a live all-providers-busy failure
+  (OpenRouter 429, Groq empty, Gemini 429, OpenAI 429): per-provider
+  model fallback chains in `config.json` (`model_fallbacks` per
+  tier; OpenRouter large GLM 5.3 free -> Nemotron 3 Ultra free ->
+  `openrouter/free`, small Nemotron Lightning free -> Gemma 4 31B
+  free -> `openrouter/free`; Groq 120B -> 20B; Gemini Pro -> Flash
+  -> Flash Lite). On 429/empty/5xx/timeout or a retired-model
+  config error (400/404) the next model on the same key is tried
+  before switching provider, and the model that answered is
+  recorded; 401/403 auth stops the provider without looping the
+  chain. Empty answers retry once on the same model first. A
+  dashboard task that fails only with rate-limit/empty/timeout is
+  requeued with `retry_at` +60s, up to 3 attempts, with a waiting
+  message, then fails honestly; scheduled retries bypass the
+  provider cooldown bench. CLI `run`/`act` print a retry suggestion
+  instead of sleeping.
+
 - Bigger default models everywhere: OpenRouter first with GLM 5.3 free (large) and Nemotron 3.5 Lightning free (small), Groq 120B both tiers, Gemini Pro latest (large), Cerebras 70B, Mistral Large/Medium, DeepSeek Reasoner, OpenAI GPT-4o (large).
 
 - Action context hard-capped after a live Groq HTTP 413: total

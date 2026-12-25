@@ -647,6 +647,7 @@ class ActionExecutor:
         self.files_read = []
         self.provider = ""
         self.model = ""
+        self.error_categories = []
 
     # ----- transaction helpers -----
     def _backup(self, resolved, rel):
@@ -829,6 +830,8 @@ class ActionExecutor:
                         f"({context_budget} chars)")
                     continue
                 self.rollback()
+                self.error_categories = list(
+                    result.get("error_categories") or [])
                 return self._result(
                     False, "", result.get("error") or "model call failed")
             self.provider = result.get("provider", "") or self.provider
@@ -930,6 +933,7 @@ class ActionExecutor:
             "model": self.model,
             "cached": False,
             "error": error or None,
+            "error_categories": list(self.error_categories),
             "action_log": list(self.log),
             "files_read": list(self.files_read),
             "files_changed": [d.split(" (")[0] for d in diff],
@@ -937,7 +941,8 @@ class ActionExecutor:
         }
 
 
-def make_model_fn(root, agent_id, env=None, opener=None, provider=None):
+def make_model_fn(root, agent_id, env=None, opener=None, provider=None,
+                  ignore_cooldown=False):
     """Model caller through the shared provider auto-switch.
 
     Action answers are never cached: a cached plan must not replay
@@ -958,14 +963,16 @@ def make_model_fn(root, agent_id, env=None, opener=None, provider=None):
             ACTION_MAX_TOKENS, temperature, messages,
             contract_hash="action-executor-v1",
             operator_text=messages[-1]["content"],
-            provider=provider, no_cache=True, env=env, opener=opener)
+            provider=provider, no_cache=True, env=env, opener=opener,
+            ignore_cooldown=ignore_cooldown)
 
     return model_fn
 
 
 def run_action_task(prompt, agent_id="C1", root=agency.ROOT,
                     workspace=None, env=None, opener=None,
-                    provider=None, model_fn=None):
+                    provider=None, model_fn=None,
+                    ignore_cooldown=False):
     """Run one action task; critical external work waits approval."""
     workspace = Path(workspace) if workspace else Path(root)
     reasons = classify_critical_external(prompt, workspace)
@@ -982,7 +989,8 @@ def run_action_task(prompt, agent_id="C1", root=agency.ROOT,
             "files_read": [], "files_changed": [], "diff": [],
         }
     fn = model_fn or make_model_fn(
-        root, agent_id, env=env, opener=opener, provider=provider)
+        root, agent_id, env=env, opener=opener, provider=provider,
+        ignore_cooldown=ignore_cooldown)
     executor = ActionExecutor(workspace, fn)
     result = executor.run(prompt, agent_id)
     result["critical"] = False
