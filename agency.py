@@ -926,7 +926,8 @@ def call_provider(name, provider_cfg, api_key, prompt, timeout=60, opener=None,
     if temperature is not None:
         payload_body["temperature"] = temperature
     body = json.dumps(payload_body).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json",
+               "User-Agent": "agency-system/1.0"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     request = urllib.request.Request(
