@@ -219,12 +219,15 @@ python3 agency.py fetch --url "https://example.com/page"
 
 How it works:
 
-1. **Search (leads, not proof).** Keyless DuckDuckGo HTML search
-   returns the top `web.search_results` results (default 8),
-   deduplicated by URL, snippets trimmed. If search fails or is
-   blocked, the command stops with a clear error and fabricates
-   nothing. Search results are leads: verify claims on the official
-   page, which is what the fetched extracts are for.
+1. **Search (leads, not proof).** Keyless search tries backends in
+   order — DuckDuckGo Lite, then Brave Search, then DuckDuckGo
+   HTML — and uses the first that returns results. It returns the
+   top `web.search_results` results (default 8), deduplicated by
+   URL, snippets trimmed, search-engine internal links skipped.
+   If every backend fails or is blocked, the command stops with a
+   clear error naming each backend and fabricates nothing. Search
+   results are leads: verify claims on the official page, which is
+   what the fetched extracts are for.
 2. **Fetch (extract in code).** The top `--fetch-top` pages
    (default 3) are fetched and stripped with the same trimming as
    `--input-file`: boilerplate out, links kept as `text (url)`,
@@ -249,8 +252,11 @@ Limits and respect: fetch only public pages. No login walls, no
 scraping behind authentication, no bypassing paywalls or robots
 restrictions. Search and fetch are for reading a few pages a human
 could open, not bulk scraping; keep volumes low and prefer official
-pages. DuckDuckGo HTML search is unofficial and can change or block
-at any time; when it does, supply source URLs manually instead.
+pages. The search backends (DuckDuckGo Lite/HTML, Brave Search)
+are unofficial, need no API key, and can change or block at any
+time; respect their rate limits, keep query volume low, and do not
+hammer them with retries. When all of them block, supply source
+URLs manually instead.
 
 Key setup reminder: to run the model step, put a free provider key
 (for example Groq) in `.env` as `GROQ_API_KEY=...`. `.env` is
@@ -325,8 +331,9 @@ no cooldown, server retry, local unreachable), cache TTL/key/stats/
 clear, empty/refusal/truncation guards, temperature, placeholder
 halting and fencing, invented-URL warnings, usage accounting with
 failed attempts, HTML boilerplate/link/dedupe trimming, dry-run
-making no call, and Stage 3 web tools: DuckDuckGo result parsing
-and dedupe, fetch extraction/title/redirects, https/private-IP/
+making no call, and Stage 3 web tools: DuckDuckGo Lite/HTML and
+Brave result parsing, backend fallback order, dedupe,
+fetch extraction/title/redirects, https/private-IP/
 credential rejection, research dry-run with no network, and the
 research flow where supplied URLs pass the post-check and invented
 URLs are warned and not cached.

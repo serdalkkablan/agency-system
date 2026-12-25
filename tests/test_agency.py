@@ -707,6 +707,51 @@ DDG_HTML = """
 """
 
 
+DDG_LITE_HTML = """
+<html><body><table>
+<tr><td>1.</td><td><a rel="nofollow" class='result-link'
+ href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fjobs%2F1&amp;rut=x">Support Role One</a></td></tr>
+<tr><td></td><td class='result-snippet'>Remote <b>support</b>, pay stated.</td></tr>
+<tr><td></td><td><span class='link-text'>example.com/jobs/1</span></td></tr>
+<tr><td>2.</td><td><a rel="nofollow" class='result-link'
+ href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fjobs%2F1&amp;rut=y">Duplicate</a></td></tr>
+<tr><td></td><td class='result-snippet'>Duplicate snippet.</td></tr>
+<tr><td>3.</td><td><a class='result-link'
+ href="https://lite.duckduckgo.com/lite/?q=related">Related search</a></td></tr>
+</table></body></html>
+"""
+
+BRAVE_HTML = """
+<html><body>
+<div class="snippet svelte-x" data-pos="0" data-type="web">
+ <a href="/go/v1/opaque" class="l1">
+  <cite class="snippet-url desktop-small-regular">https://example.com
+   <span>› jobs › support-1</span></cite>
+  <div class="title search-snippet-title line-clamp-1"
+       title="Support Role One">Support Role One</div>
+ </a>
+ <div class="generic-snippet"><div class="content">
+  <span>Remote <strong>support</strong>, pay stated.</span>
+ </div></div>
+</div>
+<div class="snippet svelte-x" data-pos="1" data-type="web">
+ <a href="/go/v1/opaque2" class="l1">
+  <cite class="snippet-url">example.org › jobs › 2</cite>
+  <div class="title search-snippet-title">Support Role Two</div>
+ </a>
+ <div class="generic-snippet"><div class="content">
+  <span>Second role snippet.</span>
+ </div></div>
+</div>
+<div class="snippet" data-type="web">
+ <a href="/search?q=related"><cite class="snippet-url">
+  https://search.brave.com › search</cite>
+  <div class="title search-snippet-title">Related</div></a>
+</div>
+</body></html>
+"""
+
+
 class WebTests(unittest.TestCase):
     def run_cli(self, root, argv, env=None):
         out, err = io.StringIO(), io.StringIO()
@@ -734,6 +779,52 @@ class WebTests(unittest.TestCase):
             agency.search_web("x", {}, opener=blocked,
                               resolver=public_resolver)
         self.assertIn("blocked", str(ctx.exception))
+
+    def test_lite_parsing_unwraps_dedupes_skips_internal(self):
+        results = agency.parse_search_results(DDG_LITE_HTML, limit=8)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["url"], "https://example.com/jobs/1")
+        self.assertEqual(results[0]["title"], "Support Role One")
+        self.assertIn("pay stated", results[0]["snippet"])
+
+    def test_brave_parsing_rebuilds_cite_urls(self):
+        results = agency.parse_brave_results(BRAVE_HTML, limit=8)
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0]["url"],
+                         "https://example.com/jobs/support-1")
+        self.assertEqual(results[0]["title"], "Support Role One")
+        self.assertIn("pay stated", results[0]["snippet"])
+        self.assertEqual(results[1]["url"], "https://example.org/jobs/2")
+
+    def test_search_fallback_order_lite_then_brave(self):
+        calls = []
+
+        def opener(req, timeout=None):
+            calls.append(req.full_url)
+            if "lite.duckduckgo.com" in req.full_url:
+                return FakeWebResponse(
+                    "<html><body>anomaly captcha</body></html>")
+            return FakeWebResponse(BRAVE_HTML)
+
+        results = agency.search_web(
+            "support roles", {}, opener=opener, resolver=public_resolver)
+        self.assertEqual(len(results), 2)
+        self.assertIn("lite.duckduckgo.com", calls[0])
+        self.assertIn("search.brave.com", calls[1])
+        self.assertEqual(len(calls), 2)
+
+    def test_search_lite_success_skips_other_backends(self):
+        calls = []
+
+        def opener(req, timeout=None):
+            calls.append(req.full_url)
+            return FakeWebResponse(DDG_LITE_HTML)
+
+        results = agency.search_web(
+            "support roles", {}, opener=opener, resolver=public_resolver)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("lite.duckduckgo.com", calls[0])
 
     def test_fetch_extraction_title_and_links(self):
         page = ("<html><head><title>Job &amp; City</title></head><body>"

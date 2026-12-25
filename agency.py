@@ -559,6 +559,11 @@ def validate_fetch_url(url, resolver=None):
         if not addresses:
             raise WebError(f"Cannot resolve host {host}")
     for ip in addresses:
+        # 198.18.0.0/15 is the benchmarking range; proxy setups
+        # (fake-IP DNS) resolve public hosts into it. It is not a
+        # private LAN range, so allow it or nothing fetches there.
+        if ip in ipaddress.ip_network("198.18.0.0/15"):
+            continue
         if not ip.is_global:
             raise WebError(
                 f"Refusing to fetch {host}: resolves to non-public "
@@ -709,7 +714,11 @@ def _ddg_result_url(href):
 
 
 class _DDGParser(HTMLParser):
-    """Collect result__a links and result__snippet texts in order."""
+    """Collect DDG result links and snippets in order.
+
+    Covers both markups: HTML endpoint (result__a / result__snippet)
+    and Lite endpoint (result-link / result-snippet).
+    """
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -721,9 +730,10 @@ class _DDGParser(HTMLParser):
     def handle_starttag(self, tag, attrs):
         attr = dict(attrs)
         classes = (attr.get("class") or "").split()
-        if tag == "a" and "result__a" in classes:
+        if tag == "a" and ("result__a" in classes
+                           or "result-link" in classes):
             self._capture, self._href, self._buf = "title", attr.get("href", ""), []
-        elif "result__snippet" in classes:
+        elif "result__snippet" in classes or "result-snippet" in classes:
             self._capture, self._buf = "snippet", []
 
     def handle_data(self, data):
@@ -745,10 +755,98 @@ class _DDGParser(HTMLParser):
             self._capture = None
 
 
+_SEARCH_ENGINE_HOSTS = {
+    "duckduckgo.com", "html.duckduckgo.com", "lite.duckduckgo.com",
+    "search.brave.com", "www.mojeek.com",
+}
+
+
+def _is_external_result(url):
+    parsed = urllib.parse.urlparse(url or "")
+    host = (parsed.hostname or "").lower()
+    return (parsed.scheme in ("http", "https") and bool(host)
+            and host not in _SEARCH_ENGINE_HOSTS)
+
+
 def parse_search_results(page_html, limit=8, snippet_chars=300):
+    """Parse DuckDuckGo HTML or Lite result pages."""
     parser = _DDGParser()
     parser.feed(page_html or "")
-    return dedupe_results(parser.results, limit=limit,
+    external = [r for r in parser.results if _is_external_result(r["url"])]
+    return dedupe_results(external, limit=limit,
+                          snippet_chars=snippet_chars)
+
+
+def _brave_cite_url(text):
+    """Rebuild a result URL from Brave's cite text.
+
+    Brave result links are opaque /go/v1/ redirects; the cite shows
+    the real URL as 'https://example.com › path › page'.
+    """
+    cleaned = re.sub(r"\s+", " ", text or "").strip()
+    cleaned = re.sub(r"\s*›\s*", "/", cleaned).replace(" ", "")
+    if cleaned and "://" not in cleaned:
+        cleaned = "https://" + cleaned
+    return cleaned
+
+
+class _BraveParser(HTMLParser):
+    """Collect Brave web results: snippet divs with cite/title/snippet."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.results = []
+        self._current = None
+        self._capture = None   # "url" | "title" | "snippet"
+        self._depth = 0
+        self._buf = []
+
+    def handle_starttag(self, tag, attrs):
+        attr = dict(attrs)
+        classes = (attr.get("class") or "").split()
+        if self._capture:
+            self._depth += 1
+            return
+        if tag == "div" and "snippet" in classes \
+                and attr.get("data-type") in (None, "web"):
+            self._current = {"title": "", "url": "", "snippet": ""}
+            self.results.append(self._current)
+        elif self._current is not None and "snippet-url" in classes:
+            self._capture, self._depth, self._buf = "url", 1, []
+        elif self._current is not None \
+                and "search-snippet-title" in classes:
+            self._capture, self._depth, self._buf = "title", 1, []
+        elif self._current is not None and "generic-snippet" in classes:
+            self._capture, self._depth, self._buf = "snippet", 1, []
+
+    def handle_data(self, data):
+        if self._capture:
+            self._buf.append(data)
+
+    def handle_endtag(self, tag):
+        if not self._capture:
+            return
+        self._depth -= 1
+        if self._depth > 0:
+            return
+        text = re.sub(r"\s+", " ", "".join(self._buf)).strip()
+        if self._current is not None:
+            if self._capture == "url":
+                self._current["url"] = _brave_cite_url(text)
+            elif self._capture == "title" and not self._current["title"]:
+                self._current["title"] = text
+            elif self._capture == "snippet" \
+                    and not self._current["snippet"]:
+                self._current["snippet"] = text
+        self._capture = None
+
+
+def parse_brave_results(page_html, limit=8, snippet_chars=300):
+    parser = _BraveParser()
+    parser.feed(page_html or "")
+    external = [r for r in parser.results
+                if r["title"] and _is_external_result(r["url"])]
+    return dedupe_results(external, limit=limit,
                           snippet_chars=snippet_chars)
 
 
@@ -784,35 +882,54 @@ def dedupe_results(results, limit=None, snippet_chars=300):
     return out
 
 
-def search_web(query, config=None, opener=None, resolver=None, limit=None):
-    """Keyless DuckDuckGo HTML search. Results are leads, not proof.
+# Keyless search backends, tried in order. All are unofficial HTML
+# endpoints that can change or block at any time; results are leads.
+SEARCH_BACKENDS = [
+    ("DuckDuckGo Lite", "https://lite.duckduckgo.com/lite/?q=",
+     "parse_search_results"),
+    ("Brave Search", "https://search.brave.com/search?q=",
+     "parse_brave_results"),
+    ("DuckDuckGo HTML", "https://html.duckduckgo.com/html/?q=",
+     "parse_search_results"),
+]
 
-    Raises WebError with a clear message when search fails or is
-    blocked; never fabricates results.
+
+def search_web(query, config=None, opener=None, resolver=None, limit=None):
+    """Keyless web search with backend fallback. Leads, not proof.
+
+    Tries DuckDuckGo Lite, then Brave Search, then DuckDuckGo HTML.
+    Raises WebError with a clear message when every backend fails or
+    is blocked; never fabricates results.
     """
     cfg = web_cfg(config)
     limit = int(limit if limit is not None else cfg["search_results"])
-    url = ("https://html.duckduckgo.com/html/?q="
-           + urllib.parse.quote_plus(query))
-    try:
-        final_url, content_type, body, _ = _http_get(
-            url, config, opener=opener, resolver=resolver)
-    except WebError as exc:
-        raise WebError(f"Search failed: {exc}") from None
-    page = _decode_body(body, content_type)
-    results = parse_search_results(
-        page, limit=limit, snippet_chars=int(cfg["snippet_chars"]))
-    if not results:
+    parsers = {"parse_search_results": parse_search_results,
+               "parse_brave_results": parse_brave_results}
+    failures = []
+    for name, base, parser_name in SEARCH_BACKENDS:
+        url = base + urllib.parse.quote_plus(query)
+        try:
+            _final, content_type, body, _ = _http_get(
+                url, config, opener=opener, resolver=resolver)
+        except WebError as exc:
+            failures.append(f"{name}: {exc}")
+            continue
+        page = _decode_body(body, content_type)
+        results = parsers[parser_name](
+            page, limit=limit, snippet_chars=int(cfg["snippet_chars"]))
+        if results:
+            return results
         lowered = page.lower()
-        if "anomaly" in lowered or "captcha" in lowered or "blocked" in lowered:
-            raise WebError(
-                "Search appears blocked by DuckDuckGo (no results parsed). "
-                "Try again later or supply source URLs manually with "
-                "fetch/run --input.")
-        raise WebError(
-            f"Search returned no results for {query!r}. "
-            "Nothing was fabricated; try a different query.")
-    return results
+        if "anomaly" in lowered or "captcha" in lowered \
+                or "blocked" in lowered:
+            failures.append(f"{name}: blocked (no results parsed)")
+        else:
+            failures.append(f"{name}: no results parsed")
+    raise WebError(
+        f"Search failed on all backends for {query!r} "
+        f"({'; '.join(failures)}). Nothing was fabricated; try again "
+        "later, try a different query, or supply source URLs manually "
+        "with fetch/run --input.")
 
 
 def build_research_input(query, results, extracts, total_cap=12000):
@@ -955,10 +1072,20 @@ def call_provider(name, provider_cfg, api_key, prompt, timeout=60, opener=None,
                 category="rate_limit", status=exc.code,
                 retry_after=retry_after) from None
         if exc.code in (400, 401, 403):
+            provider_msg = ""
+            try:
+                parsed_detail = json.loads(detail)
+                provider_msg = str(
+                    (parsed_detail.get("error") or {}).get("message", "")
+                ).strip()[:200]
+            except Exception:
+                provider_msg = ""
+            suffix = f" Provider said: {provider_msg}" if provider_msg else ""
             raise ProviderError(
                 name,
                 "config error (HTTP %d): check model id, API key, and "
-                "provider permissions in config.json/.env" % exc.code,
+                "provider permissions in config.json/.env.%s"
+                % (exc.code, suffix),
                 category="config", status=exc.code,
                 cooldown_seconds=0) from None
         if exc.code == 402:
@@ -1000,13 +1127,16 @@ def call_provider(name, provider_cfg, api_key, prompt, timeout=60, opener=None,
     if refusal:
         raise ProviderError(name, "model refusal", category="refusal",
                             usage=usage, finish_reason=finish_reason)
-    if text is None or not str(text).strip():
-        raise ProviderError(name, "empty response", category="empty",
-                            usage=usage, finish_reason=finish_reason)
     if finish_reason == "length":
+        # Reasoning models can spend the whole cap thinking and return
+        # empty content; that is truncation, so the doubled-cap retry
+        # applies instead of a plain empty failure.
         raise ProviderError(name, "truncated response (finish_reason=length)",
                             category="truncated", usage=usage,
                             finish_reason=finish_reason)
+    if text is None or not str(text).strip():
+        raise ProviderError(name, "empty response", category="empty",
+                            usage=usage, finish_reason=finish_reason)
     if return_meta:
         return text, usage, {"finish_reason": finish_reason}
     if return_usage:
