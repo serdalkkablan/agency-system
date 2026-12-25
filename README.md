@@ -13,55 +13,98 @@ Python 3 standard library only. No dependencies. A local LLM is
 optional, never required: cloud free tiers work on their own, and
 fully free local models (Ollama, LM Studio) can be added.
 
-## Quick start
+## Quickstart
+
+You need Python 3. There are no dependencies to install.
+
+1. Clone the repository and enter it:
 
 ```bash
-python3 agency.py setup list          # see packs (all disabled at first)
-python3 agency.py providers list      # provider order and key status
-python3 agency.py run --agent R2 --input "must-haves: English" \
-  --set role=support --set location_scope=remote --dry-run
+git clone <this-repo-url> agency-system
+cd agency-system
 ```
 
-Dry run prints the system/user messages and provider order without
-calling anything. Use it to inspect exactly what an agent would be
-told. Contract placeholders like `{{role}}` are filled with repeatable
-`--set key=value`; unfilled placeholders halt the run before any call
-(`--allow-placeholders` overrides). Operator input is fenced in
-`<operator_input>` as data, not instructions.
-
-To actually run, add at least one API key (see Providers) or start
-a local model (see Fully free options), then:
+2. Create your local key file and add at least one free key:
 
 ```bash
-python3 agency.py run --agent R1 --input "Compare product X with Y"
-python3 agency.py setup enable job-search
-python3 agency.py run --pack job-search --task "Find remote support roles"
-python3 agency.py research --query "remote support roles" --agent R2 \
-  --set role=support --set location_scope=remote --fetch-top 3
+cp .env.example .env
 ```
 
-`run` and `research` accept `--note "..."`: an operator note
-appended as its own labelled section inside the fenced input, for
-facts a contract requires, such as must-haves and exclusions:
+Open `.env` in a text editor and fill in `GROQ_API_KEY`, `GEMINI_API_KEY`,
+or both. Free keys are issued by Groq (console.groq.com, API Keys) and
+Google AI Studio (aistudio.google.com, Get API key). `.env` is
+gitignored. Never commit a real key and never paste one into chat.
+No key at all also works if you run a local model instead (see
+"Fully free options" below).
+
+3. Check the provider order and which keys were picked up:
+
+```bash
+python3 agency.py providers list
+```
+
+Providers are tried top to bottom. When one hits a limit or fails,
+the next one answers automatically.
+
+4. Run your first agent. `--set` fills contract placeholders;
+unfilled placeholders stop the run before any call:
+
+```bash
+python3 agency.py run --agent O2 --set source_text="meeting notes" \
+  --input "Launch moved to Monday. Sara owns the checklist. Open question: venue?"
+```
+
+Add `--dry-run` to any command to print exactly what would be sent,
+without calling a provider.
+
+5. Research the web. Search and page fetching happen in code and
+cost zero tokens; the model only reads extracted text with source
+URLs and may cite only those URLs:
 
 ```bash
 python3 agency.py research --query "remote support roles" --agent R2 \
   --set role=support --set location_scope=remote \
-  --note "Must-haves: English C1. Exclusions: night shifts."
+  --note "Must-haves: English C1. Exclusions: night shifts." \
+  --fetch-top 3
 ```
 
-## Setup
-
-1. Copy `.env.example` to `.env` and fill in the providers you use.
-   `.env` is gitignored. Never commit real keys.
-2. Edit `config.json` if you want a different provider order, model,
-   base URL, or cooldown. Everything there is plain and editable.
-3. Enable the packs you want. Nothing is enabled by default.
+6. Enable a workflow pack and run it. Packs are disabled by default;
+a pack run saves its result under `outputs/` and stops at a human
+approval gate. It never applies, sends, or publishes anything:
 
 ```bash
-python3 agency.py setup enable app-project
-python3 agency.py setup disable app-project
+python3 agency.py setup list
+python3 agency.py setup enable job-search
+python3 agency.py pack run job-search --query "remote support roles" \
+  --set role=support --set location_scope=remote \
+  --note "Must-haves: English C1. Exclusions: night shifts." \
+  --fetch-top 2
+python3 agency.py setup disable job-search   # turn it off again
 ```
+
+7. See what you spent and what the cache holds:
+
+```bash
+python3 agency.py usage report
+python3 agency.py cache stats
+```
+
+## Honest limits
+
+- Free tiers have daily caps and the caps change without much
+  notice. Auto-switching stretches them; it does not remove them.
+- Model names in `config.json` are defaults, not promises. Providers
+  retire model ids; if a call fails with a 404 naming the model,
+  update the name in `config.json`.
+- Search uses unofficial, keyless backends (DuckDuckGo Lite, Brave
+  Search, DuckDuckGo HTML). They can change or block at any time.
+  Search results are leads, not proof: verify on official pages.
+- Fetch reads public https pages only. No login walls, paywalls, or
+  bulk scraping. Some sites block automated fetching; those pages
+  are skipped and reported, never invented.
+- Agents prepare work; a human approves anything that sends,
+  applies, pays, deletes, or publishes. Do not paste identity
+  documents or sensitive personal data into free-tier APIs.
 
 ## Providers and auto-switch
 
