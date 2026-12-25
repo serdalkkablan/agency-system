@@ -15,13 +15,15 @@
     "department": "Research",
     "id": "R1",
     "name": "Competitor scan",
-    "tier": "large"
+    "tier": "large",
+    "cache_ttl_hours": 6
   },
   {
     "department": "Research",
     "id": "R2",
     "name": "Job listing research",
-    "tier": "small"
+    "tier": "small",
+    "cache_ttl_hours": 6
   },
   {
     "department": "Writing",
@@ -57,7 +59,8 @@
     "department": "Sales",
     "id": "S2",
     "name": "Lead list builder",
-    "tier": "small"
+    "tier": "small",
+    "cache_ttl_hours": 6
   },
   {
     "department": "Support",
@@ -111,7 +114,8 @@
     "department": "Personal work",
     "id": "L1",
     "name": "Opportunity scan",
-    "tier": "small"
+    "tier": "small",
+    "cache_ttl_hours": 6
   },
   {
     "department": "Personal work",

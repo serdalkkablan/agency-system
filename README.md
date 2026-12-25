@@ -18,11 +18,16 @@ fully free local models (Ollama, LM Studio) can be added.
 ```bash
 python3 agency.py setup list          # see packs (all disabled at first)
 python3 agency.py providers list      # provider order and key status
-python3 agency.py run --agent R2 --input "role: support, scope: remote" --dry-run
+python3 agency.py run --agent R2 --input "must-haves: English" \
+  --set role=support --set location_scope=remote --dry-run
 ```
 
-Dry run prints the full prompt and provider order without calling
-anything. Use it to inspect exactly what an agent would be told.
+Dry run prints the system/user messages and provider order without
+calling anything. Use it to inspect exactly what an agent would be
+told. Contract placeholders like `{{role}}` are filled with repeatable
+`--set key=value`; unfilled placeholders halt the run before any call
+(`--allow-placeholders` overrides). Operator input is fenced in
+`<operator_input>` as data, not instructions.
 
 To actually run, add at least one API key (see Providers) or start
 a local model (see Fully free options), then:
@@ -50,11 +55,22 @@ python3 agency.py setup disable app-project
 
 Providers are tried top to bottom in `config.json` order. Cloud
 providers without a key are skipped; local providers need no key.
-On a rate-limit/quota error (HTTP 429), payment/forbidden
-(402/403), server error (5xx), timeout, or an unreachable server
-(for example a local model that is not running), the system records
-a cooldown in `.agency-state.json` (gitignored, default 60 minutes,
-configurable) and switches to the next provider. The answer reports
+Failures are classified, because one cooldown for everything wastes
+free quota:
+
+- HTTP 429: honours `Retry-After` when sent (capped), otherwise a
+  short cooldown (default 5 minutes), then switches.
+- Server error (5xx) or timeout: one quick retry on the same
+  provider, then a short cooldown and switch.
+- HTTP 400/401/403: treated as a config error (model id, key,
+  permissions), reported loudly, **no cooldown**, still switches.
+- Unreachable local server: 2-minute cooldown, then switches.
+- Empty, refusal, or truncated answers are never accepted or
+  cached. Truncation (`finish_reason=length`) retries once on the
+  same provider with a doubled output cap.
+
+Cooldowns live in `.agency-state.json` (gitignored) and are
+configurable under `cooldowns` in `config.json`. The answer reports
 which provider and model actually replied. If every provider fails,
 you get a list of each provider and its failure type. Key values
 are never printed.
@@ -120,9 +136,11 @@ The rules, in order of impact:
   The model only runs where a decision is needed.
 - **Extracted data, not raw pages.** A raw listing page can be
   ~10,000 tokens; title, employer, city, pay, and deadline extracted
-  from it are ~200. `--input-file page.html` strips tags, scripts,
-  and styles and reports chars before/after. Input is also capped
-  (`max_input_chars`, default 12,000) with a truncation note.
+  from it are ~200. `--input-file page.html` strips scripts, styles,
+  nav/header/footer/aside boilerplate, keeps links as `text (url)`,
+  deduplicates repeated lines, and reports chars before/after.
+  Input is capped (`max_input_chars`, default 12,000) keeping head
+  and tail, so apply links and deadlines at the page end survive.
 - **Compact contracts.** Runs send a short shared-rules block plus
   only the selected agent's contract, trimmed. `--full` sends the
   full contract and full shared rules with no output cap.
@@ -133,18 +151,39 @@ The rules, in order of impact:
 - **Output caps.** `max_tokens` is sent on every call: default 600
   (small tier) and 1,500 (large), overridable per agent with
   `max_output_tokens` in `agents.json`.
-- **Exact-match cache.** Identical agent + prompt runs return from
+- **Exact-match cache with TTL.** Identical runs return from
   `.agency-cache.json` (gitignored) with `Cache hit, 0 tokens` and
-  no provider call. `--no-cache` bypasses. Errors are never cached.
-- **Usage report.** Every real call and cache hit appends to
-  `.agency-usage.jsonl` (gitignored): timestamp, agent, provider,
-  model, prompt size, provider usage when returned. Inputs, outputs,
+  no provider call. The cache key includes agent, messages, tier,
+  output cap, contract hash, and temperature, so config or contract
+  changes do not serve stale answers. Research/opportunity agents
+  (R1, R2, S2, L1) expire after 6 hours by default, others after
+  7 days (`cache_ttl_hours` in `config.json` / `agents.json`).
+  `--no-cache` bypasses; `cache stats` and `cache clear` inspect
+  and empty it. Errors, empty/refusal/truncated answers, and
+  answers with invented-URL warnings are never cached.
+- **Temperature.** Small tier defaults to 0.1, large to 0.4
+  (`temperature` in `config.json`, per-agent override in
+  `agents.json`). Extraction agents should be near-deterministic.
+- **No-tools guardrail.** This runtime has no browsing or file
+  tools. Agents whose contracts mention tools get a runtime line
+  saying so: use only operator-supplied data, mark the rest
+  unverified, invent no links. Answers containing URLs that were
+  not in the operator input get a warning and are not cached.
+- **Usage report.** Every attempt appends to `.agency-usage.jsonl`
+  (gitignored): timestamp, agent, provider, model, prompt/completion/
+  total tokens split out, an `estimated` flag when the provider did
+  not report usage (estimate is chars/3.5), and failed attempts with
+  their failure kind. The report separates provider-reported from
+  estimated tokens and shows failures per provider. Inputs, outputs,
   and keys are never logged.
 
 ```bash
 python3 agency.py usage report
-python3 agency.py run --agent R2 --input-file listing.html
-python3 agency.py run --agent W2 --input "..." --full
+python3 agency.py cache stats
+python3 agency.py run --agent R2 --input-file listing.html \
+  --set role=support --set location_scope=remote
+python3 agency.py run --agent W2 --input "..." --full \
+  --set role=support --set employer="Example Co"
 ```
 
 Estimate, not a measurement: scanning 25 listings the naive way
@@ -198,7 +237,7 @@ stop conditions, output shape, and a failure check. A prompt like
 ## Project structure
 
 ```
-agency.py                  CLI: setup, providers, run, usage
+agency.py                  CLI: setup, providers, run, usage, cache
 config.json                provider order, small/large models, token saving, packs
 .env.example               key names, empty values
 templates/
@@ -219,9 +258,12 @@ python3 -m unittest discover -s tests -v
 ```
 
 Tests mock the network and prove pack enable/disable, provider
-switch on HTTP 429, skipping cloud providers without keys, local
-providers running with no key, switching when a local server is
-unreachable, and that dry-run makes no call.
+switching and error classification (Retry-After, config errors with
+no cooldown, server retry, local unreachable), cache TTL/key/stats/
+clear, empty/refusal/truncation guards, temperature, placeholder
+halting and fencing, invented-URL warnings, usage accounting with
+failed attempts, HTML boilerplate/link/dedupe trimming, and that
+dry-run makes no call.
 
 ## License
 

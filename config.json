@@ -88,6 +88,21 @@
     "max_output_tokens": {
       "large": 1500,
       "small": 600
+    },
+    "cache_ttl_hours": {
+      "default": 168,
+      "short": 6
     }
+  },
+  "temperature": {
+    "small": 0.1,
+    "large": 0.4
+  },
+  "cooldowns": {
+    "rate_limit_minutes": 5,
+    "retry_after_cap_minutes": 120,
+    "server_minutes": 5,
+    "local_unreachable_minutes": 2,
+    "payment_minutes": 60
   }
 }
