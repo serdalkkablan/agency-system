@@ -82,7 +82,14 @@ python3 agency.py pack run job-search --query "remote support roles" \
 python3 agency.py setup disable job-search   # turn it off again
 ```
 
-7. See what you spent and what the cache holds:
+7. Or skip the CLI and control everything from the dashboard:
+
+```bash
+python3 agency.py serve
+# open http://127.0.0.1:8765/
+```
+
+8. See what you spent and what the cache holds:
 
 ```bash
 python3 agency.py usage report
@@ -105,6 +112,61 @@ python3 agency.py cache stats
 - Agents prepare work; a human approves anything that sends,
   applies, pays, deletes, or publishes. Do not paste identity
   documents or sensitive personal data into free-tier APIs.
+
+## Dashboard: see and control the team
+
+```bash
+python3 agency.py serve [--port 8765] [--host 127.0.0.1]
+```
+
+Open `http://127.0.0.1:8765/`. The dashboard is served by the
+standard library only, with no external CDN, so the page itself
+works offline; only model calls and web research need the network.
+
+What you see and control:
+
+- **Office floor:** all 10 departments as rooms, all 20 agents at
+  desks with avatar initials, name, role, live status (idle,
+  working, waiting approval, done, failed), and current task.
+  Clicking a desk selects that agent.
+- **Prompt control:** type an instruction, pick an agent and/or a
+  pack, submit. The task runs automatically in a background worker
+  through the same provider auto-switch, cache, and usage logging
+  as the CLI. Research agents (`R1`, `R2`, `L1`, `S2`) use the
+  search/fetch research flow; other agents use the run flow, with
+  contract placeholders filled from your prompt.
+- **Chat thread:** your prompt, system status, and the agent result,
+  updated by polling every two seconds.
+- **Files:** every result is saved automatically under `outputs/`;
+  click a file to view its text.
+- **Stats:** tasks by status, provider order with key presence
+  (never key values), usage totals, and cache stats.
+
+Approval rules, exactly:
+
+- Ordinary research, writing, and planning runs fully automatically
+  to **Done**. No manual CLI step, no approval click.
+- A prompt that asks to change code/files/repos/accounts,
+  send/apply/publish/post, spend/pay, delete, or share personal
+  data is **critical**. The agent only prepares a plan or draft,
+  the task stops at **Waiting approval**, and you click
+  **Approve** or **Reject** in the dashboard.
+- Approve records your decision and the next step. It does not make
+  the server send, delete, pay, publish, or modify external systems
+  itself; the final critical step stays with you or a named tool.
+  Reject closes the task with nothing executed.
+
+Tasks, chat, and approvals persist in `.agency-dashboard.json`
+(gitignored, atomic writes), so a restart keeps history and resumes
+queued work. JSON APIs: `GET /api/state`, `POST /api/prompt`,
+`POST /api/approve`, `POST /api/reject`, `GET /api/files`,
+`GET /api/file?name=` (outputs only, path traversal rejected).
+
+Security: the dashboard binds `127.0.0.1` by default and warns if
+you bind another host. There is no login; anyone who can reach the
+address can submit prompts that spend your provider quota, so keep
+it on localhost unless you add your own access control. Keys never
+appear in the UI or logs, and all rendered text is escaped.
 
 ## Providers and auto-switch
 
@@ -378,8 +440,9 @@ stop conditions, output shape, and a failure check. A prompt like
 ## Project structure
 
 ```
-agency.py                  CLI: setup, providers, run, pack, research, fetch, usage, cache
-outputs/                   pack workflow results (gitignored, created on run)
+agency.py                  CLI: setup, providers, run, pack, research, fetch, usage, cache, serve
+dashboard.py               local dashboard server, automatic worker, approval gate
+outputs/                   pack and dashboard results (gitignored, created on run)
 config.json                provider order, small/large models, token saving, web, packs
 .env.example               key names, empty values
 templates/
@@ -414,7 +477,12 @@ URLs are warned and not cached. Operator notes are proven inside
 the fenced input for `run` and `research`, and the pack workflow
 runner is proven for the disabled-pack error, dry-run with no
 network or output file, and a mocked run that saves its result
-under `outputs/` and stops at human approval.
+under `outputs/` and stops at human approval. Dashboard tests prove
+a prompt auto-runs to Done and persists across a store reload, a
+critical prompt stops at Waiting approval with working
+Approve/Reject transitions, research agents use the mocked
+search/fetch flow, file listing rejects path traversal, and the
+HTTP dashboard plus JSON APIs serve and accept a prompt.
 
 ## License
 

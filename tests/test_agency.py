@@ -4,12 +4,15 @@ import shutil
 import sys
 import tempfile
 import unittest
+import threading
 import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import agency  # noqa: E402
+import dashboard  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -1095,6 +1098,281 @@ class NoteAndPackWorkflowTests(unittest.TestCase):
             self.assertIn("awaiting human approval", content)
             self.assertIn("https://example.com/jobs/1", content)
             self.assertIn(str(saved[0]), out)
+
+
+class DashboardTests(unittest.TestCase):
+    def make_app(self, root, answer="Dashboard answer", **kwargs):
+        config = agency.load_config(root)
+        config["provider_order"] = ["groq"]
+        agency.save_config(config, root)
+        app = dashboard.DashboardApp(
+            root, env={"GROQ_API_KEY": "test-key"},
+            opener=lambda req, timeout=None: FakeResponse(answer),
+            **kwargs)
+        app.start()
+        self.addCleanup(app.stop)
+        return app
+
+    def test_prompt_auto_runs_to_done_and_persists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            app = self.make_app(root, "Ship Friday. Owner: Lee.")
+            task = app.submit_prompt(
+                "Summarize: ship Friday, owner Lee", agent_id="O2")
+            self.assertTrue(app.wait_idle(10))
+            done = app.store.get_task(task["id"])
+            self.assertEqual(done["status"], "done")
+            self.assertIn("Ship Friday", done["result"])
+            self.assertTrue(done["output_file"])
+            self.assertTrue((root / "outputs" / done["output_file"]).exists())
+            state = app.state()
+            self.assertEqual(state["stats"]["tasks_by_status"]["done"], 1)
+            self.assertEqual(len(state["agents"]), 20)
+            self.assertEqual(len(state["departments"]), 10)
+            self.assertTrue(any(
+                a["id"] == "O2" and a["status"] == "done"
+                for a in state["agents"]))
+            self.assertTrue(any(
+                m["role"] == "agent" for m in state["messages"]))
+            # Restart persistence: a fresh store sees history.
+            reloaded = dashboard.DashboardStore(root)
+            self.assertEqual(
+                reloaded.get_task(task["id"])["status"], "done")
+            self.assertTrue((root / ".agency-dashboard.json").exists())
+
+    def test_critical_prompt_waits_and_approve_reject(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            app = self.make_app(
+                root, "Draft ready. Approval needed before sending.")
+            task = app.submit_prompt(
+                "Send this application email to the employer",
+                agent_id="W2")
+            self.assertTrue(app.wait_idle(10))
+            waiting = app.store.get_task(task["id"])
+            self.assertEqual(waiting["status"], "waiting_approval")
+            self.assertTrue(waiting["critical"])
+            self.assertIn("send/apply/publish/post",
+                          waiting["critical_reasons"])
+            approved = app.approve_task(task["id"])
+            self.assertEqual(approved["status"], "approved")
+            self.assertIn("does not send", approved["next_step"])
+            with self.assertRaises(ValueError):
+                app.approve_task(task["id"])
+            task2 = app.submit_prompt(
+                "Delete all files in the repo", agent_id="C1")
+            self.assertTrue(app.wait_idle(10))
+            self.assertEqual(
+                app.store.get_task(task2["id"])["status"],
+                "waiting_approval")
+            rejected = app.reject_task(task2["id"])
+            self.assertEqual(rejected["status"], "rejected")
+            self.assertIn("Nothing was executed", rejected["next_step"])
+
+    def test_research_agent_uses_search_fetch_flow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            results = [{"title": "Role One",
+                        "url": "https://example.com/jobs/1",
+                        "snippet": "Remote support."}]
+            extracts = {"https://example.com/jobs/1": {
+                "url": "https://example.com/jobs/1", "title": "Role One",
+                "text": "Support role, pay stated.",
+                "chars_fetched": 100, "chars_sent": 25}}
+            app = self.make_app(
+                root, "Role One: https://example.com/jobs/1",
+                search_fn=lambda query, config: results,
+                fetch_fn=lambda url, config: extracts[url])
+            task = app.submit_prompt(
+                "Find remote support roles", pack="job-search")
+            self.assertTrue(app.wait_idle(10))
+            done = app.store.get_task(task["id"])
+            self.assertEqual(done["agent_id"], "R2")
+            self.assertEqual(done["status"], "done")
+            self.assertIn("https://example.com/jobs/1", done["result"])
+
+    def test_files_listing_and_traversal_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            outputs = root / "outputs"
+            outputs.mkdir()
+            (outputs / "result.md").write_text("hello", encoding="utf-8")
+            (root / "secret.txt").write_text("nope", encoding="utf-8")
+            files = dashboard.list_output_files(root)
+            self.assertEqual([f["name"] for f in files], ["result.md"])
+            self.assertEqual(
+                dashboard.read_output_file(root, "result.md")["text"],
+                "hello")
+            for bad in ("../secret.txt", "..\\secret.txt", "/etc/passwd",
+                        "sub/result.md", ""):
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    dashboard.read_output_file(root, bad)
+
+    def test_http_dashboard_and_apis(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            app = self.make_app(root, "HTTP answer")
+            server = dashboard.create_server(app, port=0)
+            port = server.server_address[1]
+            thread = threading.Thread(
+                target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            base = f"http://127.0.0.1:{port}"
+            with urllib.request.urlopen(base + "/", timeout=5) as resp:
+                page = resp.read().decode("utf-8")
+            self.assertIn("Office floor", page)
+            self.assertIn("Prompt control", page)
+            self.assertNotIn("http://cdn", page)
+            self.assertNotIn("https://cdn", page)
+            with urllib.request.urlopen(
+                    base + "/api/state", timeout=5) as resp:
+                state = json.loads(resp.read())
+            self.assertEqual(len(state["agents"]), 20)
+            self.assertNotIn("test-key", json.dumps(state))
+            body = json.dumps({
+                "prompt": "Summarize: launch Monday",
+                "agent_id": "O2"}).encode()
+            request = urllib.request.Request(
+                base + "/api/prompt", data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST")
+            with urllib.request.urlopen(request, timeout=5) as resp:
+                created = json.loads(resp.read())
+                self.assertEqual(resp.status, 201)
+            self.assertTrue(app.wait_idle(10))
+            with urllib.request.urlopen(
+                    base + "/api/files", timeout=5) as resp:
+                files = json.loads(resp.read())["files"]
+            self.assertTrue(files)
+            name = files[0]["name"]
+            with urllib.request.urlopen(
+                    base + "/api/file?name=" + name, timeout=5) as resp:
+                content = json.loads(resp.read())
+            self.assertIn("HTTP answer", content["text"])
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(
+                    base + "/api/file?name=../config.json", timeout=5)
+            self.assertEqual(ctx.exception.code, 400)
+            self.assertEqual(created["task"]["status"], "queued")
+
+    def test_pack_and_auto_agent_selection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            app = self.make_app(root, "Plan ready")
+            self.assertEqual(app.resolve_agent(pack="job-search"), "R2")
+            self.assertEqual(app.resolve_agent(pack="app-project"), "P1")
+            self.assertEqual(app.resolve_agent(), "P1")
+            self.assertEqual(
+                app.resolve_agent(agent_id="W1", pack="job-search"), "W1")
+
+    def test_critical_classifier_keeps_drafting_automatic(self):
+        self.assertEqual(
+            dashboard.classify_critical("Draft an email about pricing"), [])
+        self.assertEqual(
+            dashboard.classify_critical("Review this code for bugs"), [])
+        self.assertTrue(dashboard.classify_critical(
+            "Publish this post and pay for the subscription"))
+        self.assertTrue(dashboard.classify_critical(
+            "Share my passport and bank details with them"))
+
+    def test_critical_classifier_action_intent_not_topic(self):
+        # Regression: live test "Summarize: launch Friday, owner Lee,
+        # budget approved." was gated as critical send/publish.
+        for prompt in (
+                "Summarize: launch Friday, owner Lee, budget approved.",
+                "summarize the launch plan",
+                "draft a post about X",
+                "review the deletion plan",
+                "Plan the release and summarize the risks",
+                "Write about applying for jobs"):
+            self.assertEqual(
+                dashboard.classify_critical(prompt), [], prompt)
+        for prompt in (
+                "publish the release notes",
+                "post this to LinkedIn",
+                "delete the old files",
+                "Please send it to them",
+                "Draft the post and publish it",
+                "Apply for this job"):
+            self.assertTrue(
+                dashboard.classify_critical(prompt), prompt)
+
+    def test_result_mentioning_publish_does_not_retrigger_gate(self):
+        for result in (
+                "Plan: publish the release notes Friday, "
+                "then post to LinkedIn.",
+                "Summary: launch Friday, owner Lee, budget approved. "
+                "Next, send the email to the team."):
+            self.assertEqual(
+                dashboard.classify_result_critical(result), [], result)
+        for result in (
+                "I will publish it now.",
+                "Ready to delete the old files.",
+                "Approval needed before sending.",
+                "I have sent the email."):
+            self.assertTrue(
+                dashboard.classify_result_critical(result), result)
+        # End to end: a summary whose result mentions publishing
+        # finishes Done, not Waiting approval.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            app = self.make_app(
+                root,
+                "Launch Friday, owner Lee, budget approved. "
+                "Plan: publish the release notes, then post an update.")
+            task = app.submit_prompt(
+                "Summarize: launch Friday, owner Lee, budget approved.",
+                agent_id="O2")
+            self.assertTrue(app.wait_idle(10))
+            done = app.store.get_task(task["id"])
+            self.assertEqual(done["agent_id"], "O2")
+            self.assertEqual(done["status"], "done")
+            self.assertFalse(done["critical"])
+
+    def test_http_prompt_accepts_agent_and_pack_aliases(self):
+        # Regression: live test sent agent=O2 and got auto-picked P1.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            app = self.make_app(
+                root, "Alias answer",
+                search_fn=lambda query, config: [{
+                    "title": "Role", "url": "https://example.com/j/1",
+                    "snippet": "Remote."}],
+                fetch_fn=lambda url, config: {
+                    "url": url, "title": "Role", "text": "Remote role.",
+                    "chars_fetched": 10, "chars_sent": 10})
+            server = dashboard.create_server(app, port=0)
+            port = server.server_address[1]
+            thread = threading.Thread(
+                target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            base = f"http://127.0.0.1:{port}"
+            with urllib.request.urlopen(base + "/", timeout=5) as resp:
+                page = resp.read().decode("utf-8")
+            # Dashboard JS sends the canonical field name.
+            self.assertIn("agent_id:", page)
+            for payload, expected_agent in (
+                    ({"prompt": "Summarize: launch Friday",
+                      "agent": "O2"}, "O2"),
+                    ({"prompt": "Summarize: launch Friday",
+                      "agentId": "O2"}, "O2"),
+                    ({"prompt": "Find remote support roles",
+                      "pack_id": "job-search"}, "R2")):
+                body = json.dumps(payload).encode()
+                request = urllib.request.Request(
+                    base + "/api/prompt", data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST")
+                with urllib.request.urlopen(request, timeout=5) as resp:
+                    created = json.loads(resp.read())
+                    self.assertEqual(resp.status, 201)
+                self.assertEqual(
+                    created["task"]["agent_id"], expected_agent, payload)
+            self.assertTrue(app.wait_idle(10))
 
 
 if __name__ == "__main__":

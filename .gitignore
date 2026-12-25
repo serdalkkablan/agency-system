@@ -5,3 +5,4 @@ __pycache__/
 .agency-cache.json
 .agency-usage.jsonl
 outputs/
+.agency-dashboard.json

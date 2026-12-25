@@ -1406,9 +1406,8 @@ def cmd_run(args, root):
 def _execute_run(root, config, ts, saving, label, agent, tier, max_tokens,
                  temperature, messages, contract_hash, operator_text,
                  provider=None, no_cache=False, dry_run=False):
-    """Shared execution: dry-run, cache, provider switch, usage, URL check."""
+    """CLI wrapper around _execute_run_result; prints as before."""
     prompt_text = messages_to_text(messages)
-    env = load_env(root)
     order = [provider] if provider else config.get("provider_order", [])
     if dry_run:
         print("DRY RUN \u2014 no provider called.\n")
@@ -1424,7 +1423,36 @@ def _execute_run(root, config, ts, saving, label, agent, tier, max_tokens,
         for message in messages:
             print(f"\n[{message['role']}]\n{message['content']}")
         return 0
+    result = _execute_run_result(
+        root, config, ts, saving, label, agent, tier, max_tokens,
+        temperature, messages, contract_hash, operator_text,
+        provider=provider, no_cache=no_cache)
+    if not result["ok"]:
+        print(f"Error: {result['error']}", file=sys.stderr)
+        return 1
+    print(result["text"] + result.get("warning", ""))
+    if result.get("cached"):
+        print(f"\n[Cache hit, 0 tokens \u00b7 originally "
+              f"{result.get('provider')} \u00b7 {result.get('model')}]")
+    else:
+        print(f"\n[Answered by {result.get('provider')} \u00b7 "
+              f"{result.get('model')}]")
+    return 0
 
+
+def _execute_run_result(root, config, ts, saving, label, agent, tier,
+                        max_tokens, temperature, messages, contract_hash,
+                        operator_text, provider=None, no_cache=False,
+                        env=None, opener=None):
+    """Shared execution returning a dict instead of printing.
+
+    Used by the CLI wrapper above and by the dashboard worker, so
+    cache, usage logging, provider auto-switch, and the invented-URL
+    check behave identically in both. Result keys: ok, text, warning,
+    provider, model, cached, error.
+    """
+    prompt_text = messages_to_text(messages)
+    env = load_env(root) if env is None else env
     use_cache = saving and ts.get("cache_enabled", True) and not no_cache
     key = cache_key(label, messages, tier=tier, max_tokens=max_tokens,
                     contract_hash=contract_hash, temperature=temperature)
@@ -1449,10 +1477,10 @@ def _execute_run(root, config, ts, saving, label, agent, tier, max_tokens,
                     "cached": True, "failed": False,
                     "saved_tokens": stored["total_tokens"],
                 })
-            print(hit["answer"])
-            print(f"\n[Cache hit, 0 tokens \u00b7 originally {hit.get('provider')} "
-                  f"\u00b7 {hit.get('model')}]")
-            return 0
+            return {"ok": True, "text": hit["answer"], "warning": "",
+                    "provider": hit.get("provider", ""),
+                    "model": hit.get("model", ""), "cached": True,
+                    "error": None}
         if hit:
             del cache[key]
             save_cache(cache, root)
@@ -1485,10 +1513,10 @@ def _execute_run(root, config, ts, saving, label, agent, tier, max_tokens,
             prompt_text, config, env, root=root,
             only_provider=provider, tier=tier,
             max_tokens=max_tokens, messages=messages,
-            temperature=temperature, on_attempt=on_attempt)
+            temperature=temperature, on_attempt=on_attempt, opener=opener)
     except RuntimeError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
+        return {"ok": False, "text": "", "warning": "", "provider": "",
+                "model": "", "cached": False, "error": str(exc)}
 
     success = next((a for a in reversed(attempts) if not a["failed"]), {})
     usage = success.get("usage") or {}
@@ -1515,9 +1543,9 @@ def _execute_run(root, config, ts, saving, label, agent, tier, max_tokens,
             "ttl_hours": ttl_hours,
         }
         save_cache(cache, root)
-    print(text + warning)
-    print(f"\n[Answered by {name} \u00b7 {model}]")
-    return 0
+    return {"ok": True, "text": text, "warning": warning,
+            "provider": name, "model": model, "cached": False,
+            "error": None}
 
 
 def cmd_fetch(args, root):
@@ -1858,6 +1886,13 @@ def main(argv=None, root=ROOT):
     p_usage = sub.add_parser("usage", help="Token usage report")
     p_usage.add_argument("usage_command", choices=["report"])
 
+    p_serve = sub.add_parser(
+        "serve", help="Run the local dashboard with automatic agents")
+    p_serve.add_argument("--port", type=int, default=8765,
+                         help="Dashboard port, default 8765")
+    p_serve.add_argument("--host", default="127.0.0.1",
+                         help="Bind host, default 127.0.0.1 (localhost)")
+
     args = parser.parse_args(argv)
     if args.command == "setup":
         return cmd_setup(args, root)
@@ -1875,6 +1910,9 @@ def main(argv=None, root=ROOT):
         return cmd_research(args, root)
     if args.command == "usage":
         return cmd_usage(args, root)
+    if args.command == "serve":
+        import dashboard
+        return dashboard.cmd_serve(args, root)
     return 1
 
 

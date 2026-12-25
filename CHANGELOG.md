@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- Dashboard with full automation: `python3 agency.py serve` opens a
+  local office dashboard (10 departments, 20 agents with live
+  status and current task), prompt control with agent/pack
+  selection, chat thread, files view, and stats for tasks,
+  providers (key presence only), usage, and cache. Submitted
+  prompts run automatically in a background worker through provider
+  auto-switch, cache, and usage logging; research agents use the
+  search/fetch flow. Ordinary work runs to Done with no manual step.
+  Critical prompts (change code/files/repos/accounts,
+  send/apply/publish/post, spend/pay, delete, share personal data)
+  prepare a plan or draft only and stop at Waiting approval with
+  Approve/Reject in the dashboard; approving records the decision
+  and next step without the server executing the critical action
+  itself. State persists in gitignored `.agency-dashboard.json`
+  with atomic writes; results save under `outputs/` automatically.
+  Localhost by default, no external CDN, JSON APIs under `/api/`.
+
 ## v0.1.0 — 2026-12-25
 
 First usable release. Plain and generic by design: configured per
