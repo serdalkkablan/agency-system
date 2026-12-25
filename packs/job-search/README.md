@@ -22,3 +22,15 @@ Enable it:
 python3 agency.py setup enable job-search
 python3 agency.py run --pack job-search --task "Find remote support roles"
 ```
+
+Run the declared research workflow (R2) end to end:
+
+```bash
+python3 agency.py pack run job-search --query "remote support roles" \
+  --set role=support --set location_scope=remote \
+  --note "Must-haves: English C1. Exclusions: night shifts." \
+  --fetch-top 2
+```
+
+The result is saved under `outputs/` (gitignored) and the run stops
+at human approval. Nothing is applied for or sent.

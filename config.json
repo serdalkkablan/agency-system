@@ -30,9 +30,9 @@
     "gemini": {
       "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
       "env_key": "GEMINI_API_KEY",
-      "model": "gemini-2.5-flash",
-      "model_large": "gemini-2.5-flash",
-      "model_small": "gemini-2.5-flash-lite"
+      "model": "gemini-flash-latest",
+      "model_large": "gemini-flash-latest",
+      "model_small": "gemini-flash-lite-latest"
     },
     "groq": {
       "base_url": "https://api.groq.com/openai/v1",

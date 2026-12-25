@@ -19,5 +19,9 @@
         "Draft a cover letter for one listing from supplied experience (W2)",
         "Prepare the application pack checklist from official requirements (L2)",
         "Update the application tracker from new events with sources (O1)"
-    ]
+    ],
+    "workflow": {
+        "kind": "research",
+        "agent": "R2"
+    }
 }

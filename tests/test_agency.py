@@ -980,5 +980,122 @@ class WebTests(unittest.TestCase):
             self.assertIn("Title: T", err)
 
 
+class NoteAndPackWorkflowTests(unittest.TestCase):
+    def run_cli(self, root, argv, env=None):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict("os.environ", env or {}, clear=True), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = agency.main(argv, root=root)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_note_appended_in_run_and_research_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            note = "Must-haves: English C1. Exclusions: night shifts."
+            code, out, err = self.run_cli(root, [
+                "run", "--agent", "R2", "--input", "Check these listings",
+                "--set", "role=support", "--set", "location_scope=remote",
+                "--note", note, "--dry-run"])
+            self.assertEqual(code, 0)
+            self.assertIn("Operator note:", out)
+            self.assertIn(note, out)
+            # The note sits inside the fenced operator input.
+            self.assertLess(out.index("<operator_input>"),
+                            out.index("Operator note:"))
+            self.assertLess(out.index(note), out.index("</operator_input>"))
+            # Research input builder: note section before source list,
+            # still inside the cap.
+            text, fetched, sent = agency.build_research_input(
+                "q", [{"title": "A", "url": "https://example.com/x",
+                       "snippet": "s"}], {}, total_cap=12000, note=note)
+            self.assertIn("Operator note:\n" + note, text)
+            self.assertLess(text.index("Operator note:"),
+                            text.index("Supplied source URLs:"))
+            # Research dry-run shows the note too.
+            code, out, err = self.run_cli(root, [
+                "research", "--query", "support", "--agent", "R2",
+                "--set", "role=support", "--set", "location_scope=remote",
+                "--note", note, "--dry-run"])
+            self.assertEqual(code, 0)
+            self.assertIn(note, out)
+
+    def test_pack_run_disabled_errors_with_enable_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            code, out, err = self.run_cli(root, [
+                "pack", "run", "job-search", "--query", "support roles",
+                "--set", "role=support", "--set", "location_scope=remote"])
+            self.assertEqual(code, 1)
+            self.assertIn("setup enable job-search", err)
+            self.assertFalse((root / "outputs").exists())
+
+    def test_pack_run_dry_run_no_network_no_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            agency.set_pack_enabled("job-search", True, root)
+            with mock.patch("urllib.request.urlopen",
+                            side_effect=AssertionError("network called")), \
+                    mock.patch.object(
+                        agency, "search_web",
+                        side_effect=AssertionError("search called")):
+                code, out, err = self.run_cli(root, [
+                    "pack", "run", "job-search", "--query", "support roles",
+                    "--set", "role=support",
+                    "--set", "location_scope=remote",
+                    "--note", "Must-haves: English. Exclusions: nights.",
+                    "--dry-run"])
+            self.assertEqual(code, 0)
+            self.assertIn("Pack workflow: job-search", out)
+            self.assertIn("Research plan", out)
+            self.assertIn("Operator note:", out)
+            self.assertIn("human approval", out)
+            self.assertFalse((root / "outputs").exists())
+
+    def test_pack_run_saves_output_and_stops_at_approval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            agency.set_pack_enabled("job-search", True, root)
+            config = agency.load_config(root)
+            config["provider_order"] = ["groq"]
+            agency.save_config(config, root)
+            results = [{"title": "Role One",
+                        "url": "https://example.com/jobs/1",
+                        "snippet": "Remote support."}]
+            extracts = {"https://example.com/jobs/1": {
+                "url": "https://example.com/jobs/1", "title": "Role One",
+                "text": "Support role, pay stated.",
+                "chars_fetched": 100, "chars_sent": 25}}
+            seen_prompts = []
+
+            def opener(request, timeout=None):
+                seen_prompts.append(request.data.decode())
+                return FakeResponse(
+                    "Role One: https://example.com/jobs/1")
+
+            with mock.patch.object(agency, "search_web",
+                                   return_value=results), \
+                    mock.patch.object(
+                        agency, "fetch_url",
+                        side_effect=lambda url, cfg, **kw: extracts[url]), \
+                    mock.patch("urllib.request.urlopen", opener):
+                code, out, err = self.run_cli(root, [
+                    "pack", "run", "job-search",
+                    "--query", "support roles", "--fetch-top", "1",
+                    "--set", "role=support",
+                    "--set", "location_scope=remote",
+                    "--note", "Must-haves: English. Exclusions: nights."],
+                    {"GROQ_API_KEY": "test-key"})
+            self.assertEqual(code, 0)
+            self.assertIn("Saved to", out)
+            self.assertIn("Human approval gate", out)
+            self.assertIn("Operator note:", seen_prompts[0])
+            saved = list((root / "outputs").glob("job-search-*.md"))
+            self.assertEqual(len(saved), 1)
+            content = saved[0].read_text(encoding="utf-8")
+            self.assertIn("awaiting human approval", content)
+            self.assertIn("https://example.com/jobs/1", content)
+            self.assertIn(str(saved[0]), out)
+
+
 if __name__ == "__main__":
     unittest.main()

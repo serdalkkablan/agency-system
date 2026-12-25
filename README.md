@@ -40,6 +40,16 @@ python3 agency.py research --query "remote support roles" --agent R2 \
   --set role=support --set location_scope=remote --fetch-top 3
 ```
 
+`run` and `research` accept `--note "..."`: an operator note
+appended as its own labelled section inside the fenced input, for
+facts a contract requires, such as must-haves and exclusions:
+
+```bash
+python3 agency.py research --query "remote support roles" --agent R2 \
+  --set role=support --set location_scope=remote \
+  --note "Must-haves: English C1. Exclusions: night shifts."
+```
+
 ## Setup
 
 1. Copy `.env.example` to `.env` and fill in the providers you use.
@@ -278,6 +288,26 @@ Included, both disabled by default:
 
 `packs/_template/` shows how to make your own pack.
 
+A pack can declare a workflow in its manifest, for example
+`"workflow": {"kind": "research", "agent": "R2"}` in
+`packs/job-search/pack.json`. Run it with:
+
+```bash
+python3 agency.py setup enable job-search
+python3 agency.py pack run job-search --query "remote support roles" \
+  --set role=support --set location_scope=remote \
+  --note "Must-haves: English C1. Exclusions: night shifts." \
+  --fetch-top 2
+```
+
+The pack must be enabled first; a disabled pack fails with the
+enable command. The workflow reuses the research flow (search and
+fetch in code, then the named agent), saves the result to a
+timestamped file under `outputs/` (gitignored), prints the path,
+and stops at the human approval gate. It never applies, sends, or
+publishes anything. `--dry-run` prints the plan and prompt shape
+and writes no output file.
+
 ## Agents
 
 `templates/core-library.md` holds 20 contracted templates, two per
@@ -305,7 +335,8 @@ stop conditions, output shape, and a failure check. A prompt like
 ## Project structure
 
 ```
-agency.py                  CLI: setup, providers, run, research, fetch, usage, cache
+agency.py                  CLI: setup, providers, run, pack, research, fetch, usage, cache
+outputs/                   pack workflow results (gitignored, created on run)
 config.json                provider order, small/large models, token saving, web, packs
 .env.example               key names, empty values
 templates/
@@ -336,7 +367,11 @@ Brave result parsing, backend fallback order, dedupe,
 fetch extraction/title/redirects, https/private-IP/
 credential rejection, research dry-run with no network, and the
 research flow where supplied URLs pass the post-check and invented
-URLs are warned and not cached.
+URLs are warned and not cached. Operator notes are proven inside
+the fenced input for `run` and `research`, and the pack workflow
+runner is proven for the disabled-pack error, dry-run with no
+network or output file, and a mocked run that saves its result
+under `outputs/` and stops at human approval.
 
 ## License
 

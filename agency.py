@@ -6,9 +6,11 @@ Keys come from environment variables or a local .env file and are
 never printed, logged, or written anywhere by this tool.
 """
 import argparse
+import contextlib
 import hashlib
 import html
 from html.parser import HTMLParser
+import io
 import ipaddress
 import json
 import math
@@ -206,6 +208,21 @@ def fill_placeholders(text, values):
         return match.group(0)
 
     return PLACEHOLDER_RE.sub(repl, text), missing
+
+
+def append_operator_note(user_input, note):
+    """Append an operator note as its own labelled section.
+
+    The note stays inside the fenced operator input (data, not
+    instructions) so contracts that require extra operator-supplied
+    facts, such as must-haves or exclusions, can be satisfied without
+    editing the main input.
+    """
+    if not note or not str(note).strip():
+        return user_input
+    base = (user_input or "").rstrip()
+    section = f"Operator note:\n{str(note).strip()}"
+    return f"{base}\n\n{section}" if base else section
 
 
 def fenced_input(user_input):
@@ -932,12 +949,15 @@ def search_web(query, config=None, opener=None, resolver=None, limit=None):
         "with fetch/run --input.")
 
 
-def build_research_input(query, results, extracts, total_cap=12000):
+def build_research_input(query, results, extracts, total_cap=12000,
+                         note=None):
     """Operator input from search leads + fetched extracts.
 
     extracts: {url: fetch_url dict}. Total input is capped; the
     source URL list is kept at the end so citations can be checked.
-    Returns (text, chars_fetched, chars_sent).
+    An operator note is appended as its own labelled section before
+    the source list, inside the same cap. Returns
+    (text, chars_fetched, chars_sent).
     """
     lines = [
         f"Research query: {query}",
@@ -964,7 +984,7 @@ def build_research_input(query, results, extracts, total_cap=12000):
         lines.append("")
     sources = "\n".join(
         ["Supplied source URLs:"] + [f"- {r['url']}" for r in results])
-    text = "\n".join(lines).strip()
+    text = append_operator_note("\n".join(lines).strip(), note)
     if total_cap and len(text) + len(sources) + 2 > total_cap:
         budget = max(0, total_cap - len(sources) - 2)
         text = cap_text(text, budget)
@@ -1163,7 +1183,10 @@ def cooldown_seconds_for(exc, provider_cfg, config):
     if exc.category == "payment":
         return cooldowns.get("payment_minutes",
                              config.get("cooldown_minutes", 60)) * 60
-    if exc.category in ("config", "empty", "refusal", "truncated", "shape"):
+    if exc.category in ("config", "empty", "refusal", "truncated", "shape",
+                        "http"):
+        # A 404 model name or one odd response must not bench a
+        # provider for an hour; fixing config should work at once.
         return 0
     return config.get("cooldown_minutes", 60) * 60
 
@@ -1333,9 +1356,11 @@ def cmd_run(args, root):
         if args.input_file:
             raw_input = Path(args.input_file).read_text(encoding="utf-8")
             from_file = True
-        user_input, note = prepare_input(raw_input, config, from_file)
-        if note:
-            print(note, file=sys.stderr)
+        user_input, trim_note = prepare_input(raw_input, config, from_file)
+        if trim_note:
+            print(trim_note, file=sys.stderr)
+        user_input = append_operator_note(
+            user_input, getattr(args, "note", None))
         if args.agent:
             agent = get_agent(args.agent, root)
             tier = agent.get("tier", "large")
@@ -1532,11 +1557,12 @@ def cmd_research(args, root):
 
     if args.dry_run:
         # No network, no model call: show the plan and prompt shape.
-        placeholder_input = (
+        placeholder_input = append_operator_note(
             f"Research query: {args.query}\n"
             "[Search results and page extracts with source URLs will be "
-            "supplied here by code at run time.]\n"
-            "Supplied source URLs:\n- [supplied at run time]")
+            "supplied here by code at run time.]",
+            getattr(args, "note", None))
+        placeholder_input += "\n\nSupplied source URLs:\n- [supplied at run time]"
         try:
             messages, contract_hash, missing = build_agent_messages(
                 args.agent, placeholder_input, root, compact=saving,
@@ -1581,7 +1607,8 @@ def cmd_research(args, root):
         print(note, file=sys.stderr)
     total_cap = ts.get("max_input_chars", 12000) if saving else 0
     user_input, chars_fetched, chars_sent = build_research_input(
-        args.query, results, extracts, total_cap=total_cap or 10 ** 9)
+        args.query, results, extracts, total_cap=total_cap or 10 ** 9,
+        note=getattr(args, "note", None))
     print(f"Search: {len(results)} results (leads), "
           f"fetched {len(extracts)} pages, "
           f"{chars_fetched} chars fetched -> {chars_sent} chars sent",
@@ -1604,6 +1631,76 @@ def cmd_research(args, root):
         root, config, ts, saving, args.agent, agent, tier, max_tokens,
         temperature, messages, contract_hash, operator_text,
         provider=args.provider, no_cache=args.no_cache, dry_run=False)
+
+
+def cmd_pack_run(args, root):
+    """Run a pack's declared workflow and stop at human approval.
+
+    The workflow is declared in the pack manifest, for example
+    {"workflow": {"kind": "research", "agent": "R2"}}. Research
+    workflows reuse the research flow (search + fetch in code, then
+    the named agent). The result is saved under outputs/ (gitignored)
+    and the path printed. Nothing is applied for, sent, or published:
+    the run stops at the human approval gate.
+    """
+    config = load_config(root)
+    packs = list_packs(root)
+    if args.pack not in packs:
+        print(f"Error: unknown pack '{args.pack}'. Available: "
+              f"{', '.join(packs) or 'none'}", file=sys.stderr)
+        return 1
+    if args.pack not in config.get("enabled_packs", []):
+        print(f"Error: pack '{args.pack}' is not enabled. "
+              f"Enable it first: python3 agency.py setup enable {args.pack}",
+              file=sys.stderr)
+        return 1
+    workflow = packs[args.pack].get("workflow") or {}
+    if workflow.get("kind") != "research" or not workflow.get("agent"):
+        print(f"Error: pack '{args.pack}' declares no research workflow "
+              "in its pack.json, so there is nothing to run here. "
+              "Use run --pack for a one-off task instead.",
+              file=sys.stderr)
+        return 1
+    research_args = argparse.Namespace(
+        query=args.query, agent=workflow["agent"],
+        fetch_top=args.fetch_top, provider=args.provider,
+        dry_run=args.dry_run, full=args.full, no_cache=args.no_cache,
+        set=args.set, allow_placeholders=args.allow_placeholders,
+        note=args.note)
+    print(f"Pack workflow: {args.pack} -> research agent "
+          f"{workflow['agent']}")
+    if args.dry_run:
+        code = cmd_research(research_args, root)
+        if code == 0:
+            print("\n[Pack dry run: no output file written. A real run "
+                  "saves the result under outputs/ and stops at human "
+                  "approval; nothing is applied for or sent.]")
+        return code
+    captured = io.StringIO()
+    with contextlib.redirect_stdout(captured):
+        code = cmd_research(research_args, root)
+    result = captured.getvalue()
+    if result:
+        print(result, end="" if result.endswith("\n") else "\n")
+    if code != 0:
+        print("Pack workflow failed; no output file written.",
+              file=sys.stderr)
+        return code
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    outputs_dir = Path(root) / "outputs"
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+    path = outputs_dir / f"{args.pack}-{stamp}.md"
+    header = (f"# {args.pack} workflow result\n\n"
+              f"- Query: {args.query}\n"
+              f"- Agent: {workflow['agent']}\n"
+              f"- Generated: {stamp} (UTC)\n"
+              "- Status: awaiting human approval. Nothing has been "
+              "applied for, sent, or published.\n\n")
+    path.write_text(header + result, encoding="utf-8")
+    print(f"\nSaved to {path}")
+    print("[Human approval gate: review the saved result. Nothing has "
+          "been applied for, sent, or published.]")
+    return 0
 
 
 def _row_tokens(row):
@@ -1696,6 +1793,36 @@ def main(argv=None, root=ROOT):
                        help="Fill a {{placeholder}}; repeatable")
     p_run.add_argument("--allow-placeholders", action="store_true",
                        help="Run even if placeholders remain unfilled")
+    p_run.add_argument("--note",
+                       help="Operator note appended as a labelled "
+                            "section inside the fenced input, e.g. "
+                            "must-haves and exclusions")
+
+    p_pack = sub.add_parser(
+        "pack", help="Run an enabled pack's declared workflow")
+    pack_sub = p_pack.add_subparsers(dest="pack_command", required=True)
+    p_pack_run = pack_sub.add_parser(
+        "run",
+        help="Run the pack workflow; saves output, stops at approval")
+    p_pack_run.add_argument("pack", help="Pack id, e.g. job-search")
+    p_pack_run.add_argument("--query", required=True, help="Search query")
+    p_pack_run.add_argument("--fetch-top", type=int, default=2,
+                            help="Fetch extracts for top N results")
+    p_pack_run.add_argument("--provider", help="Use only this provider")
+    p_pack_run.add_argument("--dry-run", action="store_true",
+                            help="Print plan and prompt shape, call nothing")
+    p_pack_run.add_argument("--full", action="store_true",
+                            help="Send full contract + full shared rules")
+    p_pack_run.add_argument("--no-cache", action="store_true",
+                            help="Bypass the exact-match cache")
+    p_pack_run.add_argument("--set", action="append", default=[],
+                            metavar="KEY=VALUE",
+                            help="Fill a {{placeholder}}; repeatable")
+    p_pack_run.add_argument("--allow-placeholders", action="store_true",
+                            help="Run even if placeholders remain unfilled")
+    p_pack_run.add_argument("--note",
+                            help="Operator note, e.g. must-haves and "
+                                 "exclusions")
 
     p_fetch = sub.add_parser(
         "fetch", help="Fetch a public page and print extracted text")
@@ -1723,6 +1850,10 @@ def main(argv=None, root=ROOT):
                             help="Fill a {{placeholder}}; repeatable")
     p_research.add_argument("--allow-placeholders", action="store_true",
                             help="Run even if placeholders remain unfilled")
+    p_research.add_argument("--note",
+                            help="Operator note appended as a labelled "
+                                 "section inside the fenced input, e.g. "
+                                 "must-haves and exclusions")
 
     p_usage = sub.add_parser("usage", help="Token usage report")
     p_usage.add_argument("usage_command", choices=["report"])
@@ -1736,6 +1867,8 @@ def main(argv=None, root=ROOT):
         return cmd_cache(args, root)
     if args.command == "run":
         return cmd_run(args, root)
+    if args.command == "pack":
+        return cmd_pack_run(args, root)
     if args.command == "fetch":
         return cmd_fetch(args, root)
     if args.command == "research":
