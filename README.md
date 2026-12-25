@@ -36,6 +36,8 @@ a local model (see Fully free options), then:
 python3 agency.py run --agent R1 --input "Compare product X with Y"
 python3 agency.py setup enable job-search
 python3 agency.py run --pack job-search --task "Find remote support roles"
+python3 agency.py research --query "remote support roles" --agent R2 \
+  --set role=support --set location_scope=remote --fetch-top 3
 ```
 
 ## Setup
@@ -164,11 +166,13 @@ The rules, in order of impact:
 - **Temperature.** Small tier defaults to 0.1, large to 0.4
   (`temperature` in `config.json`, per-agent override in
   `agents.json`). Extraction agents should be near-deterministic.
-- **No-tools guardrail.** This runtime has no browsing or file
+- **No-tools guardrail.** Plain `run` has no browsing or file
   tools. Agents whose contracts mention tools get a runtime line
   saying so: use only operator-supplied data, mark the rest
-  unverified, invent no links. Answers containing URLs that were
-  not in the operator input get a warning and are not cached.
+  unverified, invent no links. In `research` mode browsing is done
+  by code first (see Stage 3) and the line changes to cite only
+  supplied URLs. Either way, answers containing URLs that were
+  not supplied get a warning and are not cached.
 - **Usage report.** Every attempt appends to `.agency-usage.jsonl`
   (gitignored): timestamp, agent, provider, model, prompt/completion/
   total tokens split out, an `estimated` flag when the provider did
@@ -193,6 +197,64 @@ candidates reaching the model, the same scan can land around
 15,000–25,000 tokens. On free tiers that is roughly the difference
 between one scan a day and ten. Measure your own runs with
 `usage report` instead of trusting any estimate, including this one.
+
+## Stage 3: web tools for Research
+
+Browsing is done by code, before the model call, so it costs zero
+tokens. The model receives search leads plus extracted page text
+with source URLs, and must cite only supplied URLs.
+
+```bash
+# Search + fetch in code, then run the agent on supplied sources
+python3 agency.py research --query "remote support roles" --agent R2 \
+  --set role=support --set location_scope=remote --fetch-top 3
+
+# See the plan and prompt shape; no network, no model call
+python3 agency.py research --query "remote support roles" --agent R2 \
+  --set role=support --set location_scope=remote --dry-run
+
+# Fetch one public page and print extracted text
+python3 agency.py fetch --url "https://example.com/page"
+```
+
+How it works:
+
+1. **Search (leads, not proof).** Keyless DuckDuckGo HTML search
+   returns the top `web.search_results` results (default 8),
+   deduplicated by URL, snippets trimmed. If search fails or is
+   blocked, the command stops with a clear error and fabricates
+   nothing. Search results are leads: verify claims on the official
+   page, which is what the fetched extracts are for.
+2. **Fetch (extract in code).** The top `--fetch-top` pages
+   (default 3) are fetched and stripped with the same trimming as
+   `--input-file`: boilerplate out, links kept as `text (url)`,
+   repeated lines deduplicated, capped at `web.fetch_chars`
+   (default 6,000) per page. The command reports chars fetched
+   versus chars sent. Total operator input stays under the
+   token-saving input cap, with the supplied source URL list kept.
+3. **Run.** The agent runs through the normal provider switch,
+   cache, and usage log. In research mode the guardrail line says
+   browsing was done by code and only supplied URLs may be cited;
+   the invented-URL post-check still applies against supplied URLs,
+   and answers with invented URLs are warned and not cached.
+
+Fetch safety: https only (http allowed only for localhost), no
+credentials in URLs, redirects are followed manually and
+re-validated, and hosts resolving to private, loopback, or
+link-local addresses are refused (SSRF guard; best-effort, not a
+complete DNS-rebinding defence). Only HTML/text content types are
+fetched, with timeout and size caps (`web` in `config.json`).
+
+Limits and respect: fetch only public pages. No login walls, no
+scraping behind authentication, no bypassing paywalls or robots
+restrictions. Search and fetch are for reading a few pages a human
+could open, not bulk scraping; keep volumes low and prefer official
+pages. DuckDuckGo HTML search is unofficial and can change or block
+at any time; when it does, supply source URLs manually instead.
+
+Key setup reminder: to run the model step, put a free provider key
+(for example Groq) in `.env` as `GROQ_API_KEY=...`. `.env` is
+gitignored. Never commit a key and never paste one into chat.
 
 ## Packs
 
@@ -237,8 +299,8 @@ stop conditions, output shape, and a failure check. A prompt like
 ## Project structure
 
 ```
-agency.py                  CLI: setup, providers, run, usage, cache
-config.json                provider order, small/large models, token saving, packs
+agency.py                  CLI: setup, providers, run, research, fetch, usage, cache
+config.json                provider order, small/large models, token saving, web, packs
 .env.example               key names, empty values
 templates/
   core-library.md          20 agent contracts
@@ -262,8 +324,12 @@ switching and error classification (Retry-After, config errors with
 no cooldown, server retry, local unreachable), cache TTL/key/stats/
 clear, empty/refusal/truncation guards, temperature, placeholder
 halting and fencing, invented-URL warnings, usage accounting with
-failed attempts, HTML boilerplate/link/dedupe trimming, and that
-dry-run makes no call.
+failed attempts, HTML boilerplate/link/dedupe trimming, dry-run
+making no call, and Stage 3 web tools: DuckDuckGo result parsing
+and dedupe, fetch extraction/title/redirects, https/private-IP/
+credential rejection, research dry-run with no network, and the
+research flow where supplied URLs pass the post-check and invented
+URLs are warned and not cached.
 
 ## License
 

@@ -668,5 +668,226 @@ class QuickWinTests(unittest.TestCase):
         self.assertIn("head+tail", note)
 
 
+
+class FakeWebResponse:
+    def __init__(self, body, status=200, headers=None):
+        self._body = body.encode() if isinstance(body, str) else body
+        self.status = status
+        self.headers = headers or {"Content-Type": "text/html; charset=utf-8"}
+
+    def read(self, size=-1):
+        return self._body if size is None or size < 0 else self._body[:size]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def public_resolver(host, port, proto=None):
+    return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+
+DDG_HTML = """
+<html><body>
+<div class="result">
+ <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fjobs%2F1&amp;rut=x">Support Role One</a>
+ <a class="result__snippet" href="//duckduckgo.com/l/?uddg=x">Remote support, pay stated.</a>
+</div>
+<div class="result">
+ <a class="result__a" href="https://example.com/jobs/1#apply">Support Role One duplicate</a>
+ <a class="result__snippet">Duplicate snippet.</a>
+</div>
+<div class="result">
+ <a class="result__a" href="https://example.org/jobs/2">Support Role Two</a>
+ <a class="result__snippet">Second role snippet.</a>
+</div>
+</body></html>
+"""
+
+
+class WebTests(unittest.TestCase):
+    def run_cli(self, root, argv, env=None):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict("os.environ", env or {}, clear=True), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = agency.main(argv, root=root)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_search_parsing_unwraps_and_dedupes(self):
+        results = agency.parse_search_results(DDG_HTML, limit=8)
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0]["url"], "https://example.com/jobs/1")
+        self.assertEqual(results[0]["title"], "Support Role One")
+        self.assertIn("pay stated", results[0]["snippet"])
+        self.assertEqual(results[1]["url"], "https://example.org/jobs/2")
+
+    def test_search_web_mocked_and_blocked(self):
+        opener = lambda req, timeout=None: FakeWebResponse(DDG_HTML)
+        results = agency.search_web(
+            "support roles", {}, opener=opener, resolver=public_resolver)
+        self.assertEqual(len(results), 2)
+        blocked = lambda req, timeout=None: FakeWebResponse(
+            "<html><body>anomaly captcha</body></html>")
+        with self.assertRaises(agency.WebError) as ctx:
+            agency.search_web("x", {}, opener=blocked,
+                              resolver=public_resolver)
+        self.assertIn("blocked", str(ctx.exception))
+
+    def test_fetch_extraction_title_and_links(self):
+        page = ("<html><head><title>Job &amp; City</title></head><body>"
+                "<nav>Menu</nav><h1>Support role</h1>"
+                "<p>Pay: 2000</p>"
+                "<p><a href='https://example.com/apply'>Apply</a></p>"
+                "<footer>Copyright</footer></body></html>")
+        result = agency.fetch_url(
+            "https://example.com/jobs/1", {},
+            opener=lambda req, timeout=None: FakeWebResponse(page),
+            resolver=public_resolver)
+        self.assertEqual(result["title"], "Job & City")
+        self.assertIn("Support role", result["text"])
+        self.assertIn("Apply (https://example.com/apply)", result["text"])
+        self.assertNotIn("Menu", result["text"])
+        self.assertEqual(result["url"], "https://example.com/jobs/1")
+
+    def test_fetch_rejects_http_private_and_credentials(self):
+        for url in ("http://example.com/x",
+                    "https://127.0.0.1/x",
+                    "https://192.168.1.10/x",
+                    "https://10.0.0.5/x",
+                    "https://169.254.169.254/latest/meta-data",
+                    "https://user:pass@example.com/x",
+                    "ftp://example.com/x"):
+            with self.assertRaises(agency.WebError, msg=url):
+                agency.validate_fetch_url(url, resolver=public_resolver)
+        # Resolved private address is rejected too (SSRF guard).
+        private = lambda host, port, proto=None: [
+            (2, 1, 6, "", ("192.168.0.9", port))]
+        with self.assertRaises(agency.WebError):
+            agency.validate_fetch_url("https://example.com/x",
+                                      resolver=private)
+        # http localhost is allowed.
+        agency.validate_fetch_url("http://localhost:8000/x")
+
+    def test_fetch_redirect_revalidated_and_content_type(self):
+        calls = []
+
+        def opener(request, timeout=None):
+            calls.append(request.full_url)
+            if len(calls) == 1:
+                return FakeWebResponse("", status=302, headers={
+                    "Location": "https://example.org/final"})
+            return FakeWebResponse("<html><body><p>Final</p></body></html>")
+
+        result = agency.fetch_url("https://example.com/start", {},
+                                  opener=opener, resolver=public_resolver)
+        self.assertEqual(result["url"], "https://example.org/final")
+        self.assertIn("Final", result["text"])
+        with self.assertRaises(agency.WebError):
+            agency.fetch_url(
+                "https://example.com/file.pdf", {},
+                opener=lambda req, timeout=None: FakeWebResponse(
+                    b"%PDF-1.4", headers={"Content-Type": "application/pdf"}),
+                resolver=public_resolver)
+
+    def test_dedupe_and_caps(self):
+        results = agency.dedupe_results([
+            {"title": "A", "url": "https://example.com/x/", "snippet": "s" * 500},
+            {"title": "A2", "url": "https://EXAMPLE.com/x#frag", "snippet": ""},
+            {"title": "B", "url": "https://example.org/y", "snippet": "ok"},
+        ], limit=8, snippet_chars=50)
+        self.assertEqual(len(results), 2)
+        self.assertLessEqual(len(results[0]["snippet"]), 53)
+        extracts = {"https://example.com/x/": {
+            "url": "https://example.com/x/", "title": "A",
+            "text": "z" * 5000, "chars_fetched": 9000, "chars_sent": 5000}}
+        text, fetched, sent = agency.build_research_input(
+            "q", results, extracts, total_cap=1200)
+        self.assertEqual(fetched, 9000)
+        self.assertLessEqual(sent, 1200)
+        self.assertIn("Supplied source URLs:", text)
+        self.assertIn("https://example.org/y", text)
+
+    def test_research_dry_run_no_network(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            with mock.patch("urllib.request.urlopen",
+                            side_effect=AssertionError("network called")), \
+                    mock.patch.object(
+                        agency, "search_web",
+                        side_effect=AssertionError("search called")):
+                code, out, err = self.run_cli(root, [
+                    "research", "--query", "remote support roles",
+                    "--agent", "R2", "--set", "role=support",
+                    "--set", "location_scope=remote", "--dry-run"])
+            self.assertEqual(code, 0)
+            self.assertIn("Research plan", out)
+            self.assertIn("browsing was done by code", out)
+            self.assertNotIn("no browsing or tools", out)
+
+    def test_research_flow_supplied_url_ok_invented_warned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            config = agency.load_config(root)
+            config["provider_order"] = ["groq"]
+            agency.save_config(config, root)
+            results = [
+                {"title": "Role One", "url": "https://example.com/jobs/1",
+                 "snippet": "Remote."},
+                {"title": "Role Two", "url": "https://example.org/jobs/2",
+                 "snippet": "Remote too."},
+            ]
+            extracts = {"https://example.com/jobs/1": {
+                "url": "https://example.com/jobs/1", "title": "Role One",
+                "text": "Support role, pay 2000.",
+                "chars_fetched": 100, "chars_sent": 23}}
+            answers = iter([
+                "Role One: https://example.com/jobs/1",
+                "Apply: https://invented.example/apply",
+            ])
+            argv = ["research", "--query", "support", "--agent", "R2",
+                    "--fetch-top", "1", "--set", "role=support",
+                    "--set", "location_scope=remote"]
+            env = {"GROQ_API_KEY": "test-key"}
+            with mock.patch.object(agency, "search_web",
+                                   return_value=results), \
+                    mock.patch.object(
+                        agency, "fetch_url",
+                        side_effect=lambda url, cfg, **kw: extracts[url]), \
+                    mock.patch(
+                        "urllib.request.urlopen",
+                        lambda req, timeout=None: FakeResponse(next(answers))):
+                code, out, err = self.run_cli(root, argv, env)
+                self.assertEqual(code, 0)
+                self.assertIn("https://example.com/jobs/1", out)
+                self.assertNotIn("Warning: answer contains URLs", out)
+                self.assertIn("chars fetched", err)
+                # Second run: different query avoids cache, invented URL.
+                code, out, err = self.run_cli(
+                    root, ["research", "--query", "support 2",
+                           "--agent", "R2", "--fetch-top", "1",
+                           "--set", "role=support",
+                           "--set", "location_scope=remote"], env)
+            self.assertEqual(code, 0)
+            self.assertIn("Warning: answer contains URLs", out)
+            self.assertIn("https://invented.example/apply", out)
+            # Only the clean answer was cached.
+            self.assertEqual(len(agency.load_cache(root)), 1)
+
+    def test_fetch_cli_prints_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            fake = {"url": "https://example.com/x", "title": "T",
+                    "text": "Extracted body", "chars_fetched": 100,
+                    "chars_sent": 14}
+            with mock.patch.object(agency, "fetch_url", return_value=fake):
+                code, out, err = self.run_cli(
+                    root, ["fetch", "--url", "https://example.com/x"])
+            self.assertEqual(code, 0)
+            self.assertIn("Extracted body", out)
+            self.assertIn("Title: T", err)
+
+
 if __name__ == "__main__":
     unittest.main()

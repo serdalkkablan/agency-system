@@ -104,5 +104,10 @@
     "server_minutes": 5,
     "local_unreachable_minutes": 2,
     "payment_minutes": 60
+  },
+  "web": {
+    "search_results": 8,
+    "fetch_chars": 6000,
+    "timeout_seconds": 20
   }
 }

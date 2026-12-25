@@ -8,15 +8,19 @@ never printed, logged, or written anywhere by this tool.
 import argparse
 import hashlib
 import html
+from html.parser import HTMLParser
+import ipaddress
 import json
 import math
 import os
 import re
+import socket
 import sys
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -48,6 +52,16 @@ NO_TOOLS_LINE = (
     "Runtime limit: you have no browsing or tools in this run. Use only "
     "operator-supplied data, mark everything else unverified, and do not "
     "invent links, citations, prices, or file:line references."
+)
+# Research mode: browsing is done by code before the model call, so the
+# guardrail changes from "no sources" to "only the supplied sources".
+WEB_SOURCES_LINE = (
+    "Runtime note: browsing was done by code before this run. The "
+    "operator input contains search results (leads) and page extracts "
+    "with source URLs. Cite only supplied URLs, treat search snippets "
+    "as unverified leads, mark anything not supported by a supplied "
+    "extract as unverified, and do not invent links, citations, or "
+    "prices."
 )
 
 PLACEHOLDER_RE = re.compile(r"\{\{\s*([A-Za-z0-9_]+)\s*\}\}")
@@ -202,7 +216,7 @@ def fenced_input(user_input):
 
 
 def build_agent_messages(agent_id, user_input, root=ROOT, compact=True,
-                         values=None):
+                         values=None, web_sources=False):
     """Return (messages, contract_hash, missing_placeholders).
 
     Contract + rules go in the system message; operator input is a
@@ -218,7 +232,9 @@ def build_agent_messages(agent_id, user_input, root=ROOT, compact=True,
         if name not in missing:
             missing.append(name)
     system = body + "\n\n" + (COMPACT_RULES if compact else SHARED_RULES)
-    if agent_id in NO_TOOLS_AGENTS:
+    if web_sources:
+        system += "\n\n" + WEB_SOURCES_LINE
+    elif agent_id in NO_TOOLS_AGENTS:
         system += "\n\n" + NO_TOOLS_LINE
     messages = [
         {"role": "system", "content": system},
@@ -472,6 +488,371 @@ def prepare_input(text, config, from_file=False):
             f"input truncated head+tail to {cap} chars (was {len(text)})")
         text = text[:head] + note + (text[-tail:] if tail else "")
     return text, "; ".join(notes)
+
+
+# ---------- web tools (Stage 3): fetch + search, code-first ----------
+
+class WebError(Exception):
+    """Fetch/search failure with a clear, secret-free message."""
+
+
+def web_cfg(config):
+    cfg = {"search_results": 8, "fetch_chars": 6000,
+           "timeout_seconds": 20, "max_bytes": 2000000,
+           "max_redirects": 5, "snippet_chars": 300}
+    cfg.update((config or {}).get("web", {}))
+    return cfg
+
+
+def _is_localhost(hostname):
+    host = (hostname or "").rstrip(".").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_fetch_url(url, resolver=None):
+    """Return parsed URL or raise WebError.
+
+    https only, except http on localhost. No credentials in the URL.
+    Non-localhost hosts must resolve only to global addresses, which
+    blocks private/loopback/link-local SSRF targets. This is a
+    best-effort guard: DNS is resolved here and again by the HTTP
+    stack, so it is not a complete DNS-rebinding defence.
+    """
+    parsed = urllib.parse.urlparse(url or "")
+    if parsed.username or parsed.password:
+        raise WebError("URL must not contain credentials")
+    host = parsed.hostname
+    if not host:
+        raise WebError(f"URL has no host: {url!r}")
+    local = _is_localhost(host)
+    if parsed.scheme == "http" and local:
+        return parsed
+    if parsed.scheme != "https":
+        raise WebError(
+            f"Only https URLs can be fetched (http allowed only for "
+            f"localhost): {url!r}")
+    if local:
+        raise WebError(
+            f"Refusing to fetch loopback address over https: {url!r} "
+            "(use http://localhost for local servers)")
+    try:
+        ip = ipaddress.ip_address(host)
+        addresses = [ip]
+    except ValueError:
+        resolve = resolver or socket.getaddrinfo
+        try:
+            infos = resolve(host, parsed.port or 443,
+                            proto=socket.IPPROTO_TCP)
+        except OSError as exc:
+            raise WebError(f"Cannot resolve host {host}: {exc}") from None
+        addresses = []
+        for info in infos:
+            try:
+                addresses.append(ipaddress.ip_address(info[4][0]))
+            except (IndexError, ValueError):
+                continue
+        if not addresses:
+            raise WebError(f"Cannot resolve host {host}")
+    for ip in addresses:
+        if not ip.is_global:
+            raise WebError(
+                f"Refusing to fetch {host}: resolves to non-public "
+                f"address {ip} (SSRF guard)")
+    return parsed
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _response_status(response):
+    status = getattr(response, "status", None)
+    if status is None and hasattr(response, "getcode"):
+        status = response.getcode()
+    return status or 200
+
+
+def _http_get(url, config=None, opener=None, resolver=None):
+    """GET with manual, re-validated redirects.
+
+    Returns (final_url, content_type, body_bytes, truncated).
+    """
+    cfg = web_cfg(config)
+    timeout = cfg["timeout_seconds"]
+    max_bytes = int(cfg["max_bytes"])
+    current = url
+    open_fn = opener
+    if open_fn is None:
+        open_fn = urllib.request.build_opener(_NoRedirect()).open
+    for _ in range(int(cfg["max_redirects"]) + 1):
+        validate_fetch_url(current, resolver=resolver)
+        request = urllib.request.Request(current, headers={
+            "User-Agent": "Mozilla/5.0 (compatible; AgencySystem/0.1)",
+            "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9",
+        }, method="GET")
+        try:
+            response = open_fn(request, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (301, 302, 303, 307, 308):
+                location = exc.headers.get("Location") if exc.headers else None
+                if not location:
+                    raise WebError(
+                        f"Redirect without Location from {current}") from None
+                current = urllib.parse.urljoin(current, location)
+                continue
+            raise WebError(f"HTTP {exc.code} fetching {current}") from None
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            raise WebError(f"Cannot fetch {current}: {exc}") from None
+        with response:
+            status = _response_status(response)
+            headers = getattr(response, "headers", {}) or {}
+            if status in (301, 302, 303, 307, 308):
+                location = headers.get("Location")
+                if not location:
+                    raise WebError(
+                        f"Redirect without Location from {current}")
+                current = urllib.parse.urljoin(current, location)
+                continue
+            if status >= 400:
+                raise WebError(f"HTTP {status} fetching {current}")
+            content_type = headers.get("Content-Type", "") or ""
+            body = response.read(max_bytes + 1)
+            truncated = len(body) > max_bytes
+            return current, content_type, body[:max_bytes], truncated
+    raise WebError(f"Too many redirects fetching {url}")
+
+
+def _decode_body(body, content_type):
+    charset = "utf-8"
+    match = re.search(r"charset=([\w.-]+)", content_type or "", re.I)
+    if match:
+        charset = match.group(1)
+    try:
+        return body.decode(charset, "replace")
+    except LookupError:
+        return body.decode("utf-8", "replace")
+
+
+def cap_text(text, cap):
+    """Head+tail cap with a visible truncation note."""
+    if not cap or len(text) <= cap:
+        return text
+    note = "\n[Middle truncated by token-saving cap.]\n"
+    keep = max(0, cap - len(note))
+    head = keep // 2
+    tail = keep - head
+    return text[:head] + note + (text[-tail:] if tail else "")
+
+
+def fetch_url(url, config=None, opener=None, resolver=None, max_chars=None):
+    """Fetch a public page and extract readable text. Zero tokens.
+
+    Returns dict: url (final), title, text, content_type,
+    chars_fetched (extracted before cap), chars_sent (after cap),
+    truncated (byte cap hit).
+    """
+    cfg = web_cfg(config)
+    final_url, content_type, body, truncated = _http_get(
+        url, config, opener=opener, resolver=resolver)
+    ctype = content_type.split(";")[0].strip().lower()
+    raw = _decode_body(body, content_type)
+    looks_html = bool(re.search(r"(?i)<(html|body|div|p|a)\b", raw[:2000]))
+    if ctype and ctype not in (
+            "text/html", "application/xhtml+xml", "text/plain",
+            "text/markdown") and not (ctype == "application/octet-stream"
+                                      and looks_html):
+        raise WebError(
+            f"Unsupported content type {ctype!r} at {final_url}; "
+            "only HTML/text pages are fetched")
+    title = ""
+    title_match = re.search(r"(?is)<title[^>]*>(.*?)</title>", raw)
+    if title_match:
+        title = re.sub(r"\s+", " ",
+                       html.unescape(re.sub(r"<[^>]+>", " ",
+                                            title_match.group(1)))).strip()
+    if looks_html or ctype in ("text/html", "application/xhtml+xml"):
+        text = strip_html(raw)
+    else:
+        lines, seen = [], set()
+        for line in raw.splitlines():
+            line = re.sub(r"\s+", " ", line).strip()
+            if line and line not in seen:
+                seen.add(line)
+                lines.append(line)
+        text = "\n".join(lines)
+    cap = max_chars if max_chars is not None else int(cfg["fetch_chars"])
+    capped = cap_text(text, cap)
+    return {
+        "url": final_url, "title": title, "text": capped,
+        "content_type": ctype, "chars_fetched": len(text),
+        "chars_sent": len(capped), "truncated": truncated,
+    }
+
+
+def _ddg_result_url(href):
+    """Unwrap DuckDuckGo redirect links to the real result URL."""
+    href = html.unescape(href or "").strip()
+    if href.startswith("//"):
+        href = "https:" + href
+    parsed = urllib.parse.urlparse(href)
+    if "duckduckgo.com" in (parsed.hostname or ""):
+        params = urllib.parse.parse_qs(parsed.query)
+        if params.get("uddg"):
+            return params["uddg"][0]
+    return href
+
+
+class _DDGParser(HTMLParser):
+    """Collect result__a links and result__snippet texts in order."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.results = []      # [{title, url, snippet}]
+        self._capture = None   # "title" | "snippet"
+        self._href = ""
+        self._buf = []
+
+    def handle_starttag(self, tag, attrs):
+        attr = dict(attrs)
+        classes = (attr.get("class") or "").split()
+        if tag == "a" and "result__a" in classes:
+            self._capture, self._href, self._buf = "title", attr.get("href", ""), []
+        elif "result__snippet" in classes:
+            self._capture, self._buf = "snippet", []
+
+    def handle_data(self, data):
+        if self._capture:
+            self._buf.append(data)
+
+    def handle_endtag(self, tag):
+        if self._capture == "title" and tag == "a":
+            title = re.sub(r"\s+", " ", "".join(self._buf)).strip()
+            url = _ddg_result_url(self._href)
+            if title and url:
+                self.results.append(
+                    {"title": title, "url": url, "snippet": ""})
+            self._capture = None
+        elif self._capture == "snippet" and tag in ("a", "td", "div"):
+            snippet = re.sub(r"\s+", " ", "".join(self._buf)).strip()
+            if self.results and not self.results[-1]["snippet"]:
+                self.results[-1]["snippet"] = snippet
+            self._capture = None
+
+
+def parse_search_results(page_html, limit=8, snippet_chars=300):
+    parser = _DDGParser()
+    parser.feed(page_html or "")
+    return dedupe_results(parser.results, limit=limit,
+                          snippet_chars=snippet_chars)
+
+
+def _normalize_url(url):
+    parsed = urllib.parse.urlparse(url or "")
+    path = parsed.path.rstrip("/") or "/"
+    return urllib.parse.urlunparse(
+        (parsed.scheme.lower(), (parsed.hostname or "").lower(),
+         path, "", parsed.query, ""))
+
+
+def dedupe_results(results, limit=None, snippet_chars=300):
+    """Dedupe by normalized URL, trim snippets, cap count."""
+    seen, out = set(), []
+    for result in results or []:
+        url = (result.get("url") or "").strip()
+        if not url:
+            continue
+        key = _normalize_url(url)
+        if key in seen:
+            continue
+        seen.add(key)
+        snippet = re.sub(r"\s+", " ", result.get("snippet") or "").strip()
+        if snippet_chars and len(snippet) > snippet_chars:
+            snippet = snippet[:snippet_chars].rstrip() + "..."
+        out.append({
+            "title": re.sub(r"\s+", " ",
+                            result.get("title") or "").strip(),
+            "url": url, "snippet": snippet,
+        })
+        if limit and len(out) >= limit:
+            break
+    return out
+
+
+def search_web(query, config=None, opener=None, resolver=None, limit=None):
+    """Keyless DuckDuckGo HTML search. Results are leads, not proof.
+
+    Raises WebError with a clear message when search fails or is
+    blocked; never fabricates results.
+    """
+    cfg = web_cfg(config)
+    limit = int(limit if limit is not None else cfg["search_results"])
+    url = ("https://html.duckduckgo.com/html/?q="
+           + urllib.parse.quote_plus(query))
+    try:
+        final_url, content_type, body, _ = _http_get(
+            url, config, opener=opener, resolver=resolver)
+    except WebError as exc:
+        raise WebError(f"Search failed: {exc}") from None
+    page = _decode_body(body, content_type)
+    results = parse_search_results(
+        page, limit=limit, snippet_chars=int(cfg["snippet_chars"]))
+    if not results:
+        lowered = page.lower()
+        if "anomaly" in lowered or "captcha" in lowered or "blocked" in lowered:
+            raise WebError(
+                "Search appears blocked by DuckDuckGo (no results parsed). "
+                "Try again later or supply source URLs manually with "
+                "fetch/run --input.")
+        raise WebError(
+            f"Search returned no results for {query!r}. "
+            "Nothing was fabricated; try a different query.")
+    return results
+
+
+def build_research_input(query, results, extracts, total_cap=12000):
+    """Operator input from search leads + fetched extracts.
+
+    extracts: {url: fetch_url dict}. Total input is capped; the
+    source URL list is kept at the end so citations can be checked.
+    Returns (text, chars_fetched, chars_sent).
+    """
+    lines = [
+        f"Research query: {query}",
+        "Search results below are leads found by code, not verified "
+        "facts. Page extracts were fetched by code from the listed "
+        "URLs. Verify claims against the extracts; mark anything "
+        "else unverified.",
+        "",
+    ]
+    chars_fetched = 0
+    for i, result in enumerate(results, 1):
+        lines.append(f"[{i}] {result['title']}")
+        lines.append(f"URL: {result['url']}")
+        if result.get("snippet"):
+            lines.append(f"Snippet (lead, unverified): {result['snippet']}")
+        extract = extracts.get(result["url"])
+        if extract:
+            chars_fetched += extract["chars_fetched"]
+            lines.append(
+                f"Extract from {extract['url']}"
+                + (f" (title: {extract['title']})" if extract["title"]
+                   else "") + ":")
+            lines.append(extract["text"])
+        lines.append("")
+    sources = "\n".join(
+        ["Supplied source URLs:"] + [f"- {r['url']}" for r in results])
+    text = "\n".join(lines).strip()
+    if total_cap and len(text) + len(sources) + 2 > total_cap:
+        budget = max(0, total_cap - len(sources) - 2)
+        text = cap_text(text, budget)
+    text = text + "\n\n" + sources
+    return text, chars_fetched, len(text)
 
 
 # ---------- providers ----------
@@ -859,9 +1240,21 @@ def cmd_run(args, root):
     prompt_text = messages_to_text(messages)
     operator_text = user_input + "\n" + "\n".join(values.values())
 
+    return _execute_run(
+        root, config, ts, saving, label, agent, tier, max_tokens,
+        temperature, messages, contract_hash, operator_text,
+        provider=args.provider, no_cache=args.no_cache,
+        dry_run=args.dry_run)
+
+
+def _execute_run(root, config, ts, saving, label, agent, tier, max_tokens,
+                 temperature, messages, contract_hash, operator_text,
+                 provider=None, no_cache=False, dry_run=False):
+    """Shared execution: dry-run, cache, provider switch, usage, URL check."""
+    prompt_text = messages_to_text(messages)
     env = load_env(root)
-    order = [args.provider] if args.provider else config.get("provider_order", [])
-    if args.dry_run:
+    order = [provider] if provider else config.get("provider_order", [])
+    if dry_run:
         print("DRY RUN \u2014 no provider called.\n")
         print("Provider order:", ", ".join(order))
         print(f"Mode: {'compact' if saving else 'full'} \u00b7 tier {tier} "
@@ -876,7 +1269,7 @@ def cmd_run(args, root):
             print(f"\n[{message['role']}]\n{message['content']}")
         return 0
 
-    use_cache = saving and ts.get("cache_enabled", True) and not args.no_cache
+    use_cache = saving and ts.get("cache_enabled", True) and not no_cache
     key = cache_key(label, messages, tier=tier, max_tokens=max_tokens,
                     contract_hash=contract_hash, temperature=temperature)
     if use_cache:
@@ -934,7 +1327,7 @@ def cmd_run(args, root):
     try:
         name, model, text = run_with_switch(
             prompt_text, config, env, root=root,
-            only_provider=args.provider, tier=tier,
+            only_provider=provider, tier=tier,
             max_tokens=max_tokens, messages=messages,
             temperature=temperature, on_attempt=on_attempt)
     except RuntimeError as exc:
@@ -969,6 +1362,117 @@ def cmd_run(args, root):
     print(text + warning)
     print(f"\n[Answered by {name} \u00b7 {model}]")
     return 0
+
+
+def cmd_fetch(args, root):
+    config = load_config(root)
+    try:
+        result = fetch_url(args.url, config, max_chars=args.max_chars)
+    except WebError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print(f"URL: {result['url']}", file=sys.stderr)
+    if result["title"]:
+        print(f"Title: {result['title']}", file=sys.stderr)
+    print(f"Extracted {result['chars_fetched']} chars, "
+          f"printing {result['chars_sent']} chars", file=sys.stderr)
+    print(result["text"])
+    return 0
+
+
+def cmd_research(args, root):
+    config = load_config(root)
+    ts = token_saving_cfg(config)
+    saving = ts.get("enabled", True) and not args.full
+    web = web_cfg(config)
+    agent = get_agent(args.agent, root)
+    tier = agent.get("tier", "large")
+    max_tokens = agent.get("max_output_tokens") or \
+        ts.get("max_output_tokens", {}).get(tier)
+    if not saving:
+        max_tokens = None
+    temperature = temperature_for(agent, config, tier)
+    fetch_top = args.fetch_top if args.fetch_top is not None else 3
+    try:
+        values = parse_set_args(args.set)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        # No network, no model call: show the plan and prompt shape.
+        placeholder_input = (
+            f"Research query: {args.query}\n"
+            "[Search results and page extracts with source URLs will be "
+            "supplied here by code at run time.]\n"
+            "Supplied source URLs:\n- [supplied at run time]")
+        try:
+            messages, contract_hash, missing = build_agent_messages(
+                args.agent, placeholder_input, root, compact=saving,
+                values=values, web_sources=True)
+        except (ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        if missing and not args.allow_placeholders:
+            print("Error: unfilled placeholders: "
+                  + ", ".join("{{" + m + "}}" for m in missing)
+                  + ". Fill them with --set name=value (repeatable), or "
+                  "pass --allow-placeholders to run anyway.",
+                  file=sys.stderr)
+            return 1
+        print("DRY RUN \u2014 no search, fetch, or provider called.\n")
+        print("Research plan (browsing in code, 0 tokens):")
+        print(f"  1. Search DuckDuckGo HTML for: {args.query!r} "
+              f"(top {web['search_results']} results, deduped by URL)")
+        print(f"  2. Fetch top {fetch_top} result pages, extract text, "
+              f"cap {web['fetch_chars']} chars per page")
+        print(f"  3. Build operator input capped at "
+              f"{ts.get('max_input_chars', 12000)} chars with source URLs")
+        print(f"  4. Run agent {args.agent} through provider switch, "
+              "cache, and usage log; cite only supplied URLs")
+        return _execute_run(
+            root, config, ts, saving, args.agent, agent, tier, max_tokens,
+            temperature, messages, contract_hash, placeholder_input,
+            provider=args.provider, no_cache=args.no_cache, dry_run=True)
+
+    try:
+        results = search_web(args.query, config)
+    except WebError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    extracts, fetch_notes = {}, []
+    for result in results[:max(0, fetch_top)]:
+        try:
+            extracts[result["url"]] = fetch_url(result["url"], config)
+        except WebError as exc:
+            fetch_notes.append(f"fetch skipped {result['url']}: {exc}")
+    for note in fetch_notes:
+        print(note, file=sys.stderr)
+    total_cap = ts.get("max_input_chars", 12000) if saving else 0
+    user_input, chars_fetched, chars_sent = build_research_input(
+        args.query, results, extracts, total_cap=total_cap or 10 ** 9)
+    print(f"Search: {len(results)} results (leads), "
+          f"fetched {len(extracts)} pages, "
+          f"{chars_fetched} chars fetched -> {chars_sent} chars sent",
+          file=sys.stderr)
+    try:
+        messages, contract_hash, missing = build_agent_messages(
+            args.agent, user_input, root, compact=saving, values=values,
+            web_sources=True)
+    except (ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if missing and not args.allow_placeholders:
+        print("Error: unfilled placeholders: "
+              + ", ".join("{{" + m + "}}" for m in missing)
+              + ". Fill them with --set name=value (repeatable), or pass "
+              "--allow-placeholders to run anyway.", file=sys.stderr)
+        return 1
+    operator_text = user_input + "\n" + "\n".join(values.values())
+    return _execute_run(
+        root, config, ts, saving, args.agent, agent, tier, max_tokens,
+        temperature, messages, contract_hash, operator_text,
+        provider=args.provider, no_cache=args.no_cache, dry_run=False)
 
 
 def _row_tokens(row):
@@ -1062,6 +1566,33 @@ def main(argv=None, root=ROOT):
     p_run.add_argument("--allow-placeholders", action="store_true",
                        help="Run even if placeholders remain unfilled")
 
+    p_fetch = sub.add_parser(
+        "fetch", help="Fetch a public page and print extracted text")
+    p_fetch.add_argument("--url", required=True, help="https URL to fetch")
+    p_fetch.add_argument("--max-chars", type=int, default=None,
+                         help="Cap extracted chars (default: web.fetch_chars)")
+
+    p_research = sub.add_parser(
+        "research",
+        help="Search + fetch in code (0 tokens), then run an agent")
+    p_research.add_argument("--query", required=True, help="Search query")
+    p_research.add_argument("--agent", default="R2",
+                            help="Agent id, default R2")
+    p_research.add_argument("--fetch-top", type=int, default=3,
+                            help="Fetch extracts for top N results")
+    p_research.add_argument("--provider", help="Use only this provider")
+    p_research.add_argument("--dry-run", action="store_true",
+                            help="Print plan and prompt shape, call nothing")
+    p_research.add_argument("--full", action="store_true",
+                            help="Send full contract + full shared rules")
+    p_research.add_argument("--no-cache", action="store_true",
+                            help="Bypass the exact-match cache")
+    p_research.add_argument("--set", action="append", default=[],
+                            metavar="KEY=VALUE",
+                            help="Fill a {{placeholder}}; repeatable")
+    p_research.add_argument("--allow-placeholders", action="store_true",
+                            help="Run even if placeholders remain unfilled")
+
     p_usage = sub.add_parser("usage", help="Token usage report")
     p_usage.add_argument("usage_command", choices=["report"])
 
@@ -1074,6 +1605,10 @@ def main(argv=None, root=ROOT):
         return cmd_cache(args, root)
     if args.command == "run":
         return cmd_run(args, root)
+    if args.command == "fetch":
+        return cmd_fetch(args, root)
+    if args.command == "research":
+        return cmd_research(args, root)
     if args.command == "usage":
         return cmd_usage(args, root)
     return 1
