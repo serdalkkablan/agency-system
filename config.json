@@ -2,8 +2,8 @@
   "cooldown_minutes": 60,
   "enabled_packs": [],
   "provider_order": [
-    "groq",
     "openrouter",
+    "groq",
     "gemini",
     "cerebras",
     "mistral",
@@ -18,20 +18,20 @@
       "env_key": "CEREBRAS_API_KEY",
       "model": "llama-3.3-70b",
       "model_large": "llama-3.3-70b",
-      "model_small": "llama3.1-8b"
+      "model_small": "llama-3.3-70b"
     },
     "deepseek": {
       "base_url": "https://api.deepseek.com/v1",
       "env_key": "DEEPSEEK_API_KEY",
-      "model": "deepseek-chat",
-      "model_large": "deepseek-chat",
+      "model": "deepseek-reasoner",
+      "model_large": "deepseek-reasoner",
       "model_small": "deepseek-chat"
     },
     "gemini": {
       "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
       "env_key": "GEMINI_API_KEY",
-      "model": "gemini-flash-latest",
-      "model_large": "gemini-flash-latest",
+      "model": "gemini-pro-latest",
+      "model_large": "gemini-pro-latest",
       "model_small": "gemini-flash-lite-latest"
     },
     "groq": {
@@ -39,7 +39,7 @@
       "env_key": "GROQ_API_KEY",
       "model": "openai/gpt-oss-120b",
       "model_large": "openai/gpt-oss-120b",
-      "model_small": "openai/gpt-oss-20b"
+      "model_small": "openai/gpt-oss-120b"
     },
     "lmstudio": {
       "base_url": "http://localhost:1234/v1",
@@ -52,9 +52,9 @@
     "mistral": {
       "base_url": "https://api.mistral.ai/v1",
       "env_key": "MISTRAL_API_KEY",
-      "model": "mistral-small-latest",
-      "model_large": "mistral-small-latest",
-      "model_small": "ministral-8b-latest"
+      "model": "mistral-large-latest",
+      "model_large": "mistral-large-latest",
+      "model_small": "mistral-medium-latest"
     },
     "ollama": {
       "base_url": "http://localhost:11434/v1",
@@ -67,16 +67,16 @@
     "openai": {
       "base_url": "https://api.openai.com/v1",
       "env_key": "OPENAI_API_KEY",
-      "model": "gpt-4o-mini",
-      "model_large": "gpt-4o-mini",
+      "model": "gpt-4o",
+      "model_large": "gpt-4o",
       "model_small": "gpt-4o-mini"
     },
     "openrouter": {
       "base_url": "https://openrouter.ai/api/v1",
       "env_key": "OPENROUTER_API_KEY",
-      "model": "openrouter/free",
-      "model_large": "openrouter/free",
-      "model_small": "openrouter/free"
+      "model": "z-ai/glm-5.3:free",
+      "model_large": "z-ai/glm-5.3:free",
+      "model_small": "nvidia/nemotron-3.5-lightning:free"
     }
   },
   "timeout_seconds": 60,

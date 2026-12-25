@@ -289,7 +289,7 @@ class TokenSavingTests(unittest.TestCase):
                     {"GROQ_API_KEY": "test-key"})
             self.assertEqual(code, 0)
             self.assertEqual(bodies[0]["max_tokens"], 600)
-            self.assertEqual(bodies[0]["model"], "openai/gpt-oss-20b")
+            self.assertEqual(bodies[0]["model"], "openai/gpt-oss-120b")
             self.assertEqual(bodies[0]["temperature"], 0.1)
             self.assertEqual(bodies[0]["messages"][0]["role"], "system")
             self.assertIn("<operator_input>", bodies[0]["messages"][1]["content"])

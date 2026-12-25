@@ -256,7 +256,7 @@ are never printed.
 | Provider | Cost | Env key | Honest note |
 |---|---|---|---|
 | Groq | Free tier | `GROQ_API_KEY` | Daily limits, and limits get cut without much notice. |
-| OpenRouter | Free | `OPENROUTER_API_KEY` | Default model is `openrouter/free`, the router that only picks `:free` models. Free with a tight daily cap. |
+| OpenRouter | Free | `OPENROUTER_API_KEY` | Defaults are the biggest free models checked 2026-12-25: large `z-ai/glm-5.3:free` (~753B, 1M context), small `nvidia/nemotron-3.5-lightning:free`. Free models cap at 20 requests/minute and 50/day (1,000/day after $10 credit). The free list rotates, edit config.json if a model retires. |
 | Gemini | Free tier | `GEMINI_API_KEY` | Via Google AI Studio, per-model daily caps; terms restrict some uses, read them. |
 | Cerebras | Free tier | `CEREBRAS_API_KEY` | Check current terms and limits. |
 | Mistral | Free tier | `MISTRAL_API_KEY` | La Plateforme experimentation tier; check current terms. |

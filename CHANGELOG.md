@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Bigger default models everywhere: OpenRouter first with GLM 5.3 free (large) and Nemotron 3.5 Lightning free (small), Groq 120B both tiers, Gemini Pro latest (large), Cerebras 70B, Mistral Large/Medium, DeepSeek Reasoner, OpenAI GPT-4o (large).
+
 - Action context hard-capped after a live Groq HTTP 413: total
   action prompt about 9,000 chars, context is a file list plus
   per-file keyword snippets with line numbers (never whole large
