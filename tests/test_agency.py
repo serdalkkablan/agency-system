@@ -128,6 +128,63 @@ class ProviderSwitchTests(unittest.TestCase):
             self.assertNotIn("secret-value-xyz", message)
 
 
+class LocalProviderTests(unittest.TestCase):
+    def test_local_provider_runs_without_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            config = agency.load_config(root)
+            config["provider_order"] = ["ollama"]
+            seen = []
+
+            def opener(request, timeout=None):
+                seen.append(request)
+                return FakeResponse("local answer")
+
+            name, model, text = agency.run_with_switch(
+                "prompt", config, {}, root=root, opener=opener, now=1000.0)
+            self.assertEqual(name, "ollama")
+            self.assertEqual(text, "local answer")
+            self.assertIn("localhost:11434", seen[0].full_url)
+            self.assertNotIn("Authorization", seen[0].headers)
+
+    def test_unreachable_local_switches_to_next(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            config = agency.load_config(root)
+            config["provider_order"] = ["ollama", "lmstudio"]
+            calls = []
+
+            def opener(request, timeout=None):
+                calls.append(request.full_url)
+                if "11434" in request.full_url:
+                    raise urllib.error.URLError(
+                        ConnectionRefusedError("connection refused"))
+                return FakeResponse("lm studio answer")
+
+            name, model, text = agency.run_with_switch(
+                "prompt", config, {}, root=root, opener=opener, now=1000.0)
+            self.assertEqual(name, "lmstudio")
+            self.assertEqual(text, "lm studio answer")
+            self.assertEqual(len(calls), 2)
+            state = agency.load_state(root)
+            self.assertGreater(state["cooldown_until"]["ollama"], 1000.0)
+
+    def test_providers_list_marks_local(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            out = io.StringIO()
+            with mock.patch.dict("os.environ", {}, clear=True), \
+                    mock.patch("sys.stdout", out):
+                code = agency.main(["providers", "list"], root=root)
+            self.assertEqual(code, 0)
+            text = out.getvalue()
+            self.assertIn("ollama", text)
+            self.assertIn("lmstudio", text)
+            self.assertEqual(text.count("local, no key needed"), 2)
+            # Local providers come after the cloud providers by default.
+            self.assertLess(text.index("openai"), text.index("ollama"))
+
+
 class DryRunTests(unittest.TestCase):
     def test_dry_run_makes_no_call(self):
         with tempfile.TemporaryDirectory() as tmp:

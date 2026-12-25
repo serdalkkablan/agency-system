@@ -9,7 +9,9 @@ No personalization. The system is configured per project, not per
 person. It starts plain: no pack enabled, no key required to look
 around.
 
-Python 3 standard library only. No dependencies, no local LLM.
+Python 3 standard library only. No dependencies. A local LLM is
+optional, never required: cloud free tiers work on their own, and
+fully free local models (Ollama, LM Studio) can be added.
 
 ## Quick start
 
@@ -22,7 +24,8 @@ python3 agency.py run --agent R2 --input "role: support, scope: remote" --dry-ru
 Dry run prints the full prompt and provider order without calling
 anything. Use it to inspect exactly what an agent would be told.
 
-To actually run, add at least one API key (see Providers), then:
+To actually run, add at least one API key (see Providers) or start
+a local model (see Fully free options), then:
 
 ```bash
 python3 agency.py run --agent R1 --input "Compare product X with Y"
@@ -45,24 +48,62 @@ python3 agency.py setup disable app-project
 
 ## Providers and auto-switch
 
-Providers are tried top to bottom in `config.json` order. Providers
-without a key are skipped. On a rate-limit/quota error (HTTP 429),
-payment/forbidden (402/403), server error (5xx), or timeout, the
-system records a cooldown in `.agency-state.json` (gitignored,
-default 60 minutes, configurable) and switches to the next provider.
-The answer reports which provider and model actually replied.
-If every provider fails, you get a list of each provider and its
-failure type. Key values are never printed.
+Providers are tried top to bottom in `config.json` order. Cloud
+providers without a key are skipped; local providers need no key.
+On a rate-limit/quota error (HTTP 429), payment/forbidden
+(402/403), server error (5xx), timeout, or an unreachable server
+(for example a local model that is not running), the system records
+a cooldown in `.agency-state.json` (gitignored, default 60 minutes,
+configurable) and switches to the next provider. The answer reports
+which provider and model actually replied. If every provider fails,
+you get a list of each provider and its failure type. Key values
+are never printed.
 
-| Provider | Env key | Honest note |
-|---|---|---|
-| Groq | `GROQ_API_KEY` | Free tier exists, daily limits, and limits get cut without much notice. |
-| OpenRouter | `OPENROUTER_API_KEY` | Free models exist (`:free` ids, `openrouter/free` router), tight daily caps. |
-| Gemini | `GEMINI_API_KEY` | Free tier via Google AI Studio, per-model daily caps; terms restrict some uses, read them. |
-| Cerebras | `CEREBRAS_API_KEY` | Free tier has existed; check current terms. |
-| Mistral | `MISTRAL_API_KEY` | Free experiment tier has existed; check current terms. |
-| DeepSeek | `DEEPSEEK_API_KEY` | Cheap, but generally needs a paid balance. Not reliably free. |
-| OpenAI (ChatGPT API) | `OPENAI_API_KEY` | API access is generally paid. A ChatGPT subscription is not API credit. |
+| Provider | Cost | Env key | Honest note |
+|---|---|---|---|
+| Groq | Free tier | `GROQ_API_KEY` | Daily limits, and limits get cut without much notice. |
+| OpenRouter | Free | `OPENROUTER_API_KEY` | Default model is `openrouter/free`, the router that only picks `:free` models. Free with a tight daily cap. |
+| Gemini | Free tier | `GEMINI_API_KEY` | Via Google AI Studio, per-model daily caps; terms restrict some uses, read them. |
+| Cerebras | Free tier | `CEREBRAS_API_KEY` | Check current terms and limits. |
+| Mistral | Free tier | `MISTRAL_API_KEY` | La Plateforme experimentation tier; check current terms. |
+| DeepSeek | Paid / balance | `DEEPSEEK_API_KEY` | Cheap, but generally needs a paid balance. Not reliably free. |
+| OpenAI (ChatGPT API) | Paid | `OPENAI_API_KEY` | API access is generally paid. A ChatGPT subscription is not API credit. |
+| Ollama (local) | Fully free | none | Runs on your hardware. You pay in electricity and a model download, nothing else. |
+| LM Studio (local) | Fully free | none | Same: your hardware, your electricity, model download. |
+
+## Fully free options
+
+Two ways to run this system for zero money:
+
+1. **Cloud free tiers** (Groq, OpenRouter `:free`, Gemini, Cerebras,
+   Mistral): no card for the free tier, but daily caps, and caps
+   change. The auto-switch exists for exactly this: when one free
+   tier runs out, the next provider answers.
+2. **Local models** (Ollama, LM Studio): fully free, no key, no
+   daily cap, nothing leaves your machine. Quality and speed depend
+   on your hardware and the model you download. No local model is
+   required; this is an option, not a prerequisite.
+
+Ollama example (install Ollama from its official site first):
+
+```bash
+ollama pull llama3.1:8b   # download a model, a few GB
+ollama serve              # start the local server, if not running
+python3 agency.py providers list   # ollama shows: local, no key needed
+python3 agency.py run --agent R1 --input "Compare X with Y" --provider ollama
+```
+
+LM Studio: load a model in the app, start its local server
+(default port 1234), and set the model name in `config.json`
+(`local-model` is a placeholder; use the name LM Studio shows).
+
+By default local providers sit at the **end** of the order, so
+cloud free tiers answer first and local is the fallback that never
+runs out. To make local first, edit `provider_order` in
+`config.json` and move `"ollama"` (or `"lmstudio"`) to the front.
+Model names are editable too: `model_small` and `model_large` per
+provider, for example a small local model for extraction agents
+and a bigger one for writing agents.
 
 Free tiers change often. Model names in `config.json` are defaults,
 not promises: check each provider's own page for current models,
@@ -178,8 +219,9 @@ python3 -m unittest discover -s tests -v
 ```
 
 Tests mock the network and prove pack enable/disable, provider
-switch on HTTP 429, skipping providers without keys, and that
-dry-run makes no call.
+switch on HTTP 429, skipping cloud providers without keys, local
+providers running with no key, switching when a local server is
+unreachable, and that dry-run makes no call.
 
 ## License
 

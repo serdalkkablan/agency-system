@@ -270,6 +270,11 @@ def provider_model(provider_cfg, tier="large"):
             or provider_cfg.get("model", ""))
 
 
+def provider_requires_key(provider_cfg):
+    """Cloud providers need a key; local ones (Ollama, LM Studio) do not."""
+    return provider_cfg.get("requires_key", True) is not False
+
+
 def call_provider(name, provider_cfg, api_key, prompt, timeout=60, opener=None,
                   tier="large", max_tokens=None, return_usage=False):
     """One OpenAI-compatible chat completions call. Returns text."""
@@ -281,15 +286,11 @@ def call_provider(name, provider_cfg, api_key, prompt, timeout=60, opener=None,
     if max_tokens:
         payload_body["max_tokens"] = int(max_tokens)
     body = json.dumps(payload_body).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     request = urllib.request.Request(
-        url,
-        data=body,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        method="POST",
-    )
+        url, data=body, headers=headers, method="POST")
     open_fn = opener or urllib.request.urlopen
     try:
         with open_fn(request, timeout=timeout) as response:
@@ -311,7 +312,9 @@ def call_provider(name, provider_cfg, api_key, prompt, timeout=60, opener=None,
             kind = "HTTP %d" % exc.code
         raise ProviderError(name, kind) from None
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise ProviderError(name, f"network/timeout ({type(exc).__name__})") from None
+        # Connection refused (local server not running), DNS, timeout:
+        # all mean this provider cannot be reached; switch to the next.
+        raise ProviderError(name, f"unreachable ({type(exc).__name__})") from None
     try:
         text = payload["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError):
@@ -324,7 +327,11 @@ def call_provider(name, provider_cfg, api_key, prompt, timeout=60, opener=None,
 def run_with_switch(prompt, config, env, root=ROOT, only_provider=None,
                     opener=None, now=None, tier="large", max_tokens=None,
                     on_usage=None):
-    """Try providers in order; skip no-key and cooling-down providers.
+    """Try providers in order; skip keyless cloud and cooling-down ones.
+
+    Local providers (requires_key: false) run without a key. Any
+    failure, including unreachable local servers, cools the provider
+    down for the normal cooldown period and switches to the next.
 
     Returns (provider_name, model, text). Raises RuntimeError listing
     every provider and its failure type if all fail.
@@ -342,7 +349,7 @@ def run_with_switch(prompt, config, env, root=ROOT, only_provider=None,
             failures.append(f"{name}: not in config")
             continue
         key = env.get(cfg.get("env_key", ""), "")
-        if not key:
+        if provider_requires_key(cfg) and not key:
             failures.append(f"{name}: no API key set ({cfg.get('env_key')})")
             continue
         until = cooldowns.get(name, 0)
@@ -407,7 +414,10 @@ def cmd_providers(args, root):
         cfg = config.get("providers", {}).get(name, {})
         has_key = bool(env.get(cfg.get("env_key", "")))
         cooling = cooldowns.get(name, 0) > now
-        status = "key set" if has_key else "no key"
+        if not provider_requires_key(cfg):
+            status = "local, no key needed"
+        else:
+            status = "key set" if has_key else "no key"
         if cooling:
             status += ", cooling down"
         print(f"{i}. {name} — small {provider_model(cfg, 'small')} / "

@@ -8,7 +8,9 @@
     "cerebras",
     "mistral",
     "deepseek",
-    "openai"
+    "openai",
+    "ollama",
+    "lmstudio"
   ],
   "providers": {
     "cerebras": {
@@ -39,12 +41,28 @@
       "model_large": "openai/gpt-oss-120b",
       "model_small": "openai/gpt-oss-20b"
     },
+    "lmstudio": {
+      "base_url": "http://localhost:1234/v1",
+      "env_key": "",
+      "model": "local-model",
+      "model_large": "local-model",
+      "model_small": "local-model",
+      "requires_key": false
+    },
     "mistral": {
       "base_url": "https://api.mistral.ai/v1",
       "env_key": "MISTRAL_API_KEY",
       "model": "mistral-small-latest",
       "model_large": "mistral-small-latest",
       "model_small": "ministral-8b-latest"
+    },
+    "ollama": {
+      "base_url": "http://localhost:11434/v1",
+      "env_key": "",
+      "model": "llama3.1:8b",
+      "model_large": "llama3.1:8b",
+      "model_small": "llama3.1:8b",
+      "requires_key": false
     },
     "openai": {
       "base_url": "https://api.openai.com/v1",
