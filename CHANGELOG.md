@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- Action context hard-capped after a live Groq HTTP 413: total
+  action prompt about 9,000 chars, context is a file list plus
+  per-file keyword snippets with line numbers (never whole large
+  files), output capped at 2,048 tokens. Models may first return
+  only `list_files`/`read_file` actions and get the results fed
+  back before editing. HTTP 413 is classified context-too-large
+  (no provider cooldown) with one automatic retry at half context.
+
+- Agents act: build/fix/improve/create/edit prompts (dashboard or
+  `python3 agency.py act --agent C1 --input "..."`) run through a
+  sandboxed action executor (`actions.py`) instead of returning a
+  plan table. The model gets code-selected file contents and must
+  reply with structured JSON actions (`list_files`, `read_file`,
+  `write_file`, `edit_file`, `run_tests`, allowlisted
+  `run_command`); code validates every action, applies changes with
+  backups, runs the tests automatically, repairs up to 2 rounds on
+  failure, and rolls everything back if tests still fail. Diff and
+  action log are reported per task and shown in the dashboard.
+  Sandbox: workspace root only (default this folder for
+  self-improvement, `--workspace` on `serve`/`act` for your
+  project); traversal, symlink escapes, `.env`, `.git`, state/cache
+  files, and key/secret files are rejected; no delete tool, no
+  shell. Approval boundary unchanged for critical work: deleting,
+  sending/applying/publishing/posting externally, paying,
+  credentials/accounts, git push, and anything outside the
+  workspace root prepare only and wait for Approve/Reject.
+  Dashboard redesigned colorful: gradient header and stat cards,
+  per-department room/avatar colours, brighter status pills, still
+  readable contrast and mobile usable.
+
 - Dashboard with full automation: `python3 agency.py serve` opens a
   local office dashboard (10 departments, 20 agents with live
   status and current task), prompt control with agent/pack

@@ -12,6 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import agency  # noqa: E402
+import actions  # noqa: E402
 import dashboard  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
@@ -1373,6 +1374,332 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(
                     created["task"]["agent_id"], expected_agent, payload)
             self.assertTrue(app.wait_idle(10))
+
+
+class ActionExecutorTests(unittest.TestCase):
+    """Mocked model: agents act in a sandbox, tests gate changes."""
+
+    def make_workspace(self, tmp):
+        root = make_root(tmp)
+        (root / "app.py").write_text(
+            "COLOR = 'grey'\n\n\ndef greet():\n    return 'hi'\n",
+            encoding="utf-8")
+        tests = root / "tests"
+        tests.mkdir(exist_ok=True)
+        (tests / "test_app.py").write_text(
+            "import unittest\nimport app\n\n\n"
+            "class AppTests(unittest.TestCase):\n"
+            "    def test_color(self):\n"
+            "        self.assertTrue(app.COLOR)\n",
+            encoding="utf-8")
+        return root
+
+    def model_returning(self, *payloads):
+        calls = {"n": 0}
+
+        def model_fn(messages):
+            payload = payloads[min(calls["n"], len(payloads) - 1)]
+            calls["n"] += 1
+            text = payload if isinstance(payload, str) \
+                else json.dumps(payload)
+            return {"ok": True, "text": text, "warning": "",
+                    "provider": "mock", "model": "mock-1",
+                    "cached": False, "error": None}
+        return model_fn
+
+    def test_action_task_writes_file_and_tests_pass_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.make_workspace(tmp)
+            model = self.model_returning({
+                "summary": "Made the app colorful",
+                "actions": [
+                    {"tool": "read_file", "path": "app.py"},
+                    {"tool": "edit_file", "path": "app.py",
+                     "old": "COLOR = 'grey'",
+                     "new": "COLOR = 'rainbow'"},
+                    {"tool": "write_file", "path": "notes.md",
+                     "content": "# Colors\nrainbow\n"},
+                ]})
+            result = actions.run_action_task(
+                "improve yourself, make the app colorful",
+                agent_id="C1", root=root, workspace=root,
+                model_fn=model)
+            self.assertTrue(result["ok"], result["text"])
+            self.assertIn("rainbow",
+                          (root / "app.py").read_text(encoding="utf-8"))
+            self.assertTrue((root / "notes.md").exists())
+            self.assertEqual(
+                sorted(result["files_changed"]), ["app.py", "notes.md"])
+            self.assertTrue(any("Tests passed" in entry
+                                for entry in result["action_log"]))
+            self.assertIn("Diff:", result["text"])
+
+    def test_failing_tests_roll_back_after_repair_rounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.make_workspace(tmp)
+            bad = {"summary": "Break it", "actions": [
+                {"tool": "write_file", "path": "app.py",
+                 "content": "COLOR = ''\n"}]}
+            result = actions.run_action_task(
+                "fix the app color", agent_id="C1", root=root,
+                workspace=root, model_fn=self.model_returning(bad))
+            self.assertFalse(result["ok"])
+            self.assertIn("rolled back", result["text"])
+            self.assertIn("grey",
+                          (root / "app.py").read_text(encoding="utf-8"))
+            self.assertTrue(any("Rolled back" in entry
+                                for entry in result["action_log"]))
+
+    def test_repair_round_fixes_failing_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.make_workspace(tmp)
+            model = self.model_returning(
+                {"summary": "First try", "actions": [
+                    {"tool": "write_file", "path": "app.py",
+                     "content": "COLOR = ''\n"}]},
+                {"summary": "Repair", "actions": [
+                    {"tool": "edit_file", "path": "app.py",
+                     "old": "COLOR = ''",
+                     "new": "COLOR = 'violet'"}]})
+            result = actions.run_action_task(
+                "make the app colorful", agent_id="C1", root=root,
+                workspace=root, model_fn=model)
+            self.assertTrue(result["ok"], result["text"])
+            self.assertIn("violet",
+                          (root / "app.py").read_text(encoding="utf-8"))
+
+    def test_traversal_env_and_delete_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.make_workspace(tmp)
+            (root / ".env").write_text("KEY=secret", encoding="utf-8")
+            sandbox = actions.Sandbox(root)
+            for bad in ("../outside.py", "/etc/passwd", ".env",
+                        ".git/config", "credentials.json",
+                        ".agency-cache.json"):
+                with self.assertRaises(actions.ActionError, msg=bad):
+                    sandbox.resolve(bad, for_write=True)
+            link = root / "link.py"
+            try:
+                link.symlink_to("/etc/passwd")
+            except OSError:
+                link = None
+            if link is not None:
+                with self.assertRaises(actions.ActionError):
+                    sandbox.resolve("link.py", for_write=True)
+            with self.assertRaises(actions.ActionError):
+                actions.validate_action(
+                    {"tool": "delete_file", "path": "app.py"})
+            with self.assertRaises(actions.ActionError):
+                sandbox.run_command("rm -rf .")
+            with self.assertRaises(actions.ActionError):
+                sandbox.run_command(["python", "-c", "print(1)"])
+            ok, _out = sandbox.run_command(
+                ["python", "agency.py", "providers", "list"]) \
+                if (root / "agency.py").exists() else (True, "")
+            self.assertTrue(ok)
+
+    def test_critical_external_waits_approval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.make_workspace(tmp)
+            for prompt in ("delete all files in the repo",
+                           "publish the dashboard and push it",
+                           "pay for the subscription and build the app"):
+                result = actions.run_action_task(
+                    prompt, agent_id="C1", root=root, workspace=root,
+                    model_fn=self.model_returning(
+                        {"summary": "x", "actions": []}))
+                self.assertTrue(result["critical"], prompt)
+                self.assertEqual(result["files_changed"], [])
+            # Self-improvement inside the workspace is not critical.
+            self.assertEqual(actions.classify_critical_external(
+                "improve yourself the dashboard etc. "
+                "make it colorful", root), [])
+            self.assertTrue(actions.is_action_task(
+                "improve yourself the dashboard etc. "
+                "make it colorful", "P1"))
+            self.assertFalse(actions.is_action_task(
+                "Summarize the launch plan", "O2"))
+
+    def test_dashboard_action_task_acts_and_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.make_workspace(tmp)
+            config = agency.load_config(root)
+            config["provider_order"] = ["groq"]
+            agency.save_config(config, root)
+            model = self.model_returning({
+                "summary": "Dashboard made colorful",
+                "actions": [{"tool": "edit_file", "path": "app.py",
+                             "old": "COLOR = 'grey'",
+                             "new": "COLOR = 'rainbow'"}]})
+            app = dashboard.DashboardApp(
+                root, env={"GROQ_API_KEY": "test-key"},
+                opener=lambda req, timeout=None: FakeResponse("plan"),
+                workspace=root, action_model_fn=model)
+            app.start()
+            self.addCleanup(app.stop)
+            task = app.submit_prompt(
+                "improve yourself the dashboard etc. make it colorful",
+                agent_id="P1")
+            self.assertTrue(task["action_task"])
+            self.assertFalse(task["critical"])
+            self.assertTrue(app.wait_idle(20))
+            done = app.store.get_task(task["id"])
+            self.assertEqual(done["status"], "done", done)
+            self.assertEqual(done["files_changed"], ["app.py"])
+            self.assertTrue(any("Edited app.py" in entry
+                                for entry in done["action_log"]))
+            self.assertTrue(any("Tests passed" in entry
+                                for entry in done["action_log"]))
+            state = app.state()
+            self.assertEqual(state["workspace"], str(root))
+            self.assertIn("action_log", state["tasks"][0])
+            # Colorful UI ships in the page itself.
+            self.assertIn("linear-gradient", dashboard.DASHBOARD_HTML)
+            self.assertIn("palette", dashboard.DASHBOARD_HTML)
+            self.assertIn("Action log", dashboard.DASHBOARD_HTML)
+
+    def test_large_file_context_stays_under_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.make_workspace(tmp)
+            big = "\n".join(
+                f"# filler line {i} " + "x" * 60 for i in range(3000))
+            big += "\nheader{background:linear-gradient(red,blue)}\n"
+            big += "\n".join(
+                f"# tail filler {i} " + "y" * 60 for i in range(3000))
+            (root / "dashboard.py").write_text(big, encoding="utf-8")
+            sandbox = actions.Sandbox(root)
+            context, files = actions.build_context(
+                "improve yourself the dashboard etc. make it colorful",
+                sandbox)
+            self.assertLessEqual(len(context),
+                                 actions.MAX_CONTEXT_CHARS)
+            self.assertIn("dashboard.py", files)
+            self.assertIn("linear-gradient", context)
+            self.assertIn("snippets only", context)
+            # Line-numbered snippet, not the whole 400k file.
+            self.assertRegex(context, r"\n\d+: header\{background:")
+            self.assertNotIn("filler line 100 ", context)
+            executor = actions.ActionExecutor(
+                root, self.model_returning(
+                    {"summary": "x", "actions": []}))
+            messages = executor._messages(
+                "improve the dashboard, make it colorful",
+                context, "feedback " * 500)
+            total = sum(len(m["content"]) for m in messages)
+            self.assertLessEqual(
+                total, actions.ACTION_PROMPT_BUDGET_CHARS)
+            self.assertLessEqual(actions.ACTION_MAX_TOKENS, 4096)
+
+    def test_413_classified_and_retry_shrinks_context(self):
+        cfg = {"base_url": "https://example.invalid/v1",
+               "model_large": "m"}
+        def opener(req, timeout=None):
+            raise http_error(413, body=b"request too large")
+        with self.assertRaises(agency.ProviderError) as caught:
+            agency.call_provider(
+                "groq", cfg, "k", "x", opener=opener)
+        self.assertEqual(caught.exception.category,
+                         "context_too_large")
+        self.assertEqual(
+            agency.cooldown_seconds_for(
+                caught.exception, cfg, {}), 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.make_workspace(tmp)
+            (root / "dashboard.py").write_text(
+                "\n".join(f"# filler {i} " + "z" * 70
+                          for i in range(2000))
+                + "\nCOLOR = 'grey'\n", encoding="utf-8")
+            seen_lengths = []
+            calls = {"n": 0}
+            def model_fn(messages):
+                seen_lengths.append(
+                    sum(len(m["content"]) for m in messages))
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return {"ok": False, "text": "", "warning": "",
+                            "provider": "", "model": "",
+                            "cached": False,
+                            "error": "groq: context too large "
+                                     "(HTTP 413); gemini: server "
+                                     "error (HTTP 503)",
+                            "error_category": "context_too_large"}
+                return {"ok": True, "warning": "",
+                        "provider": "mock", "model": "mock-1",
+                        "cached": False, "error": None,
+                        "text": json.dumps({
+                            "summary": "Colorful",
+                            "actions": [
+                                {"tool": "edit_file",
+                                 "path": "app.py",
+                                 "old": "COLOR = 'grey'",
+                                 "new": "COLOR = 'rainbow'"}]})}
+            result = actions.run_action_task(
+                "improve yourself the dashboard etc. "
+                "make it colorful",
+                agent_id="C1", root=root, workspace=root,
+                model_fn=model_fn)
+            self.assertTrue(result["ok"], result["text"])
+            self.assertEqual(calls["n"], 2)
+            self.assertLess(seen_lengths[1], seen_lengths[0])
+            self.assertTrue(any("half context" in entry
+                                for entry in result["action_log"]))
+
+    def test_read_then_edit_flow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.make_workspace(tmp)
+            prompts = []
+            payloads = [
+                {"summary": "Reading first", "actions": [
+                    {"tool": "list_files"},
+                    {"tool": "read_file", "path": "app.py",
+                     "start_line": 1, "end_line": 2}]},
+                {"summary": "Made colorful", "actions": [
+                    {"tool": "edit_file", "path": "app.py",
+                     "old": "COLOR = 'grey'",
+                     "new": "COLOR = 'rainbow'"}]},
+            ]
+            def model_fn(messages):
+                prompts.append(messages[-1]["content"])
+                payload = payloads[min(len(prompts) - 1, 1)]
+                return {"ok": True, "text": json.dumps(payload),
+                        "warning": "", "provider": "mock",
+                        "model": "mock-1", "cached": False,
+                        "error": None}
+            result = actions.run_action_task(
+                "make the app colorful", agent_id="C1", root=root,
+                workspace=root, model_fn=model_fn)
+            self.assertTrue(result["ok"], result["text"])
+            self.assertEqual(len(prompts), 2)
+            # Second round received the read results with line numbers.
+            self.assertIn("Read results you requested", prompts[1])
+            self.assertIn("1: COLOR = 'grey'", prompts[1])
+            self.assertIn("app.py", prompts[1])
+            self.assertIn("rainbow",
+                          (root / "app.py").read_text(
+                              encoding="utf-8"))
+            self.assertTrue(any("Read round 1" in entry
+                                for entry in result["action_log"]))
+
+    def test_dashboard_critical_action_still_waits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.make_workspace(tmp)
+            app = dashboard.DashboardApp(
+                root, env={"GROQ_API_KEY": "test-key"},
+                opener=lambda req, timeout=None: FakeResponse(
+                    "Plan only. Approval needed before deleting."),
+                workspace=root,
+                action_model_fn=self.model_returning(
+                    {"summary": "x", "actions": []}))
+            app.start()
+            self.addCleanup(app.stop)
+            task = app.submit_prompt(
+                "delete all files and rebuild the app", agent_id="C1")
+            self.assertTrue(task["critical"])
+            self.assertTrue(app.wait_idle(20))
+            waiting = app.store.get_task(task["id"])
+            self.assertEqual(waiting["status"], "waiting_approval")
+            self.assertIn("grey",
+                          (root / "app.py").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

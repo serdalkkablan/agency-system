@@ -82,14 +82,24 @@ python3 agency.py pack run job-search --query "remote support roles" \
 python3 agency.py setup disable job-search   # turn it off again
 ```
 
-7. Or skip the CLI and control everything from the dashboard:
+7. Make an agent act: build/fix/improve prompts edit files in a
+sandbox, run the tests, and report the diff. No plan tables:
+
+```bash
+python3 agency.py act --agent C1 \
+  --input "improve yourself, make the dashboard colorful"
+python3 agency.py act --agent C1 --workspace ~/my-project \
+  --input "fix the failing login test"
+```
+
+8. Or skip the CLI and control everything from the dashboard:
 
 ```bash
 python3 agency.py serve
 # open http://127.0.0.1:8765/
 ```
 
-8. See what you spent and what the cache holds:
+9. See what you spent and what the cache holds:
 
 ```bash
 python3 agency.py usage report
@@ -109,14 +119,17 @@ python3 agency.py cache stats
 - Fetch reads public https pages only. No login walls, paywalls, or
   bulk scraping. Some sites block automated fetching; those pages
   are skipped and reported, never invented.
-- Agents prepare work; a human approves anything that sends,
-  applies, pays, deletes, or publishes. Do not paste identity
-  documents or sensitive personal data into free-tier APIs.
+- Agents act inside the workspace sandbox and prepare everything
+  else; a human approves anything that deletes, sends, applies,
+  pays, publishes, pushes, or touches credentials/accounts. Do not
+  paste identity documents or sensitive personal data into
+  free-tier APIs.
 
 ## Dashboard: see and control the team
 
 ```bash
-python3 agency.py serve [--port 8765] [--host 127.0.0.1]
+python3 agency.py serve [--port 8765] [--host 127.0.0.1] \
+  [--workspace PATH]
 ```
 
 Open `http://127.0.0.1:8765/`. The dashboard is served by the
@@ -133,8 +146,12 @@ What you see and control:
   pack, submit. The task runs automatically in a background worker
   through the same provider auto-switch, cache, and usage logging
   as the CLI. Research agents (`R1`, `R2`, `L1`, `S2`) use the
-  search/fetch research flow; other agents use the run flow, with
-  contract placeholders filled from your prompt.
+  search/fetch research flow. Build/fix/improve prompts are action
+  tasks and act (next section). Other agents use the run flow,
+  with contract placeholders filled from your prompt.
+- **Action log:** every action task shows files read/changed, test
+  results, repairs, and any rollback, in the task card and in
+  `/api/state`.
 - **Chat thread:** your prompt, system status, and the agent result,
   updated by polling every two seconds.
 - **Files:** every result is saved automatically under `outputs/`;
@@ -146,11 +163,15 @@ Approval rules, exactly:
 
 - Ordinary research, writing, and planning runs fully automatically
   to **Done**. No manual CLI step, no approval click.
-- A prompt that asks to change code/files/repos/accounts,
-  send/apply/publish/post, spend/pay, delete, or share personal
-  data is **critical**. The agent only prepares a plan or draft,
-  the task stops at **Waiting approval**, and you click
-  **Approve** or **Reject** in the dashboard.
+- Action tasks the operator asked for, inside the workspace root,
+  also act automatically (next section). Self-improvement is the
+  headline case: "improve yourself, make the dashboard colorful"
+  edits `dashboard.py`, runs the tests, and reports the diff.
+- A prompt that asks to delete, send/apply/publish/post externally,
+  spend/pay, touch credentials/accounts, git push, or work outside
+  the workspace root is **critical**. The agent only prepares a
+  plan or draft, the task stops at **Waiting approval**, and you
+  click **Approve** or **Reject** in the dashboard.
 - Approve records your decision and the next step. It does not make
   the server send, delete, pay, publish, or modify external systems
   itself; the final critical step stays with you or a named tool.
@@ -167,6 +188,46 @@ you bind another host. There is no login; anyone who can reach the
 address can submit prompts that spend your provider quota, so keep
 it on localhost unless you add your own access control. Keys never
 appear in the UI or logs, and all rendered text is escaped.
+
+## Agents act: the action executor
+
+Action tasks do the work instead of returning a plan. The model
+gets a file list plus keyword snippets with line numbers (selected
+in code; total prompt hard-capped at about 9,000 chars so free
+tiers do not reject it with HTTP 413), and must reply with
+structured JSON actions. It may first reply with only
+`list_files`/`read_file` actions; the system executes those and
+feeds the snippets back before the edit round. If a provider still
+answers 413, the executor retries once at half context. Code, not
+the model, enforces the sandbox:
+
+- Tools: `list_files`, `read_file`, `write_file`, `edit_file`
+  (exact-text replace), `run_tests`, and `run_command` with an
+  allowlist only (the unit tests and read-only `agency.py`
+  reports). There is no shell and no delete tool.
+- Sandbox: all file access stays inside the workspace root
+  (default: this folder, so self-improvement works out of the box;
+  `--workspace PATH` on `serve`/`act` points agents at your
+  project). Absolute paths outside the root, `..` traversal, and
+  symlink escapes are rejected. `.env`, `.git`, Agency state/cache/
+  usage files, and key/secret-looking files are never read or
+  written.
+- Test gate: changes are applied with backups, then the test suite
+  runs automatically. Pass: the change is kept and the diff is
+  reported (files, +/- lines). Fail: the failure goes back to the
+  model for up to 2 repair rounds; still failing, **everything
+  rolls back** and the failure is reported honestly.
+- Approval boundary: acting inside the workspace on work you asked
+  for is automatic. Deleting, sending/applying/publishing/posting
+  externally, paying, credentials/accounts, git push, and anything
+  outside the workspace root stop at Waiting approval.
+- Every task carries an action log: files read/changed, commands,
+  test results, repairs, rollback.
+
+```bash
+python3 agency.py act --agent C1 --input "fix the failing test"
+python3 agency.py serve --workspace ~/my-project
+```
 
 ## Providers and auto-switch
 
@@ -440,7 +501,8 @@ stop conditions, output shape, and a failure check. A prompt like
 ## Project structure
 
 ```
-agency.py                  CLI: setup, providers, run, pack, research, fetch, usage, cache, serve
+agency.py                  CLI: setup, providers, run, pack, research, fetch, usage, cache, serve, act
+actions.py                 sandboxed action executor: tools, test gate, rollback
 dashboard.py               local dashboard server, automatic worker, approval gate
 outputs/                   pack and dashboard results (gitignored, created on run)
 config.json                provider order, small/large models, token saving, web, packs

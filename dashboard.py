@@ -7,12 +7,16 @@ the task runs automatically in a background worker through the same
 provider auto-switch, cache, and usage logging as the CLI.
 
 Approval rule: ordinary research, writing, and planning run to Done
-with no manual step. A prompt that asks to change code/files/repos/
-accounts, send/apply/publish/post, spend/pay, delete, or share
-personal data is critical: the agent only prepares a plan or draft,
-the task stops at Waiting approval, and Approve/Reject in the
-dashboard records the operator decision. Approving never makes this
-server send, delete, pay, publish, or modify external systems itself.
+with no manual step. Action tasks (build/fix/improve/create/edit)
+ACT through the sandboxed executor in actions.py: the agent edits
+files inside the workspace root, tests run automatically, failures
+roll back. Self-improvement the operator asked for acts at once.
+Critical work (deleting, sending/applying/publishing/posting
+externally, paying, credentials/accounts, git push, anything
+outside the workspace root) only prepares a plan or draft, stops at
+Waiting approval, and Approve/Reject records the operator decision.
+Approving never makes this server send, delete, pay, publish, or
+modify external systems itself.
 """
 import json
 import os
@@ -27,6 +31,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 import agency
+import actions
 
 RESEARCH_AGENTS = {"R1", "R2", "L1", "S2"}
 STATE_FILENAME = ".agency-dashboard.json"
@@ -256,9 +261,12 @@ class DashboardStore:
         self.state["messages"].append(message)
         return message
 
-    def create_task(self, prompt, agent_id, pack=None):
+    def create_task(self, prompt, agent_id, pack=None,
+                    critical_reasons=None, action_task=False):
         with self.lock:
-            reasons = classify_critical(prompt)
+            reasons = (list(critical_reasons)
+                       if critical_reasons is not None
+                       else classify_critical(prompt))
             task = {
                 "id": self.state["next_task_id"],
                 "prompt": prompt,
@@ -275,6 +283,9 @@ class DashboardStore:
                 "output_file": "",
                 "approval": "",
                 "next_step": "",
+                "action_task": bool(action_task),
+                "action_log": [],
+                "files_changed": [],
                 "created_at": _now_iso(),
                 "updated_at": _now_iso(),
             }
@@ -288,7 +299,10 @@ class DashboardStore:
                 + (". Critical action detected ("
                    + ", ".join(reasons)
                    + "); agent will prepare only and stop for approval."
-                   if reasons else ". Running automatically."),
+                   if reasons else
+                   ". Action task: agent will do the work in the "
+                   "sandbox, run tests, and report the diff."
+                   if action_task else ". Running automatically."),
                 task["id"], agent_id)
             self.save_locked()
             return dict(task)
@@ -384,8 +398,13 @@ class DashboardApp:
     """Dashboard state + automatic background task worker."""
 
     def __init__(self, root=agency.ROOT, env=None, opener=None,
-                 search_fn=None, fetch_fn=None):
+                 search_fn=None, fetch_fn=None, workspace=None,
+                 action_model_fn=None):
         self.root = Path(root)
+        # Sandbox root for action tasks; default is the system
+        # folder itself, which is what makes self-improvement work.
+        self.workspace = Path(workspace) if workspace else self.root
+        self.action_model_fn = action_model_fn
         self.store = DashboardStore(self.root)
         self.env = env
         self.opener = opener
@@ -474,7 +493,18 @@ class DashboardApp:
                 f"Prompt too long ({len(prompt)} chars, "
                 f"max {MAX_PROMPT_CHARS})")
         chosen = self.resolve_agent(agent_id, pack)
-        task = self.store.create_task(prompt, chosen, pack)
+        action_task = actions.is_action_task(prompt, chosen) \
+            and chosen not in RESEARCH_AGENTS
+        if action_task:
+            # Acting inside the workspace is automatic; only
+            # critical external work stops for approval.
+            reasons = actions.classify_critical_external(
+                prompt, self.workspace)
+        else:
+            reasons = classify_critical(prompt)
+        task = self.store.create_task(
+            prompt, chosen, pack, critical_reasons=reasons,
+            action_task=action_task)
         self.queue.put(task["id"])
         return task
 
@@ -535,7 +565,10 @@ class DashboardApp:
                       "error": str(exc)}
         if not result["ok"]:
             updated = self.store.update_task(
-                task_id, status="failed", error=result["error"] or "failed")
+                task_id, status="failed", error=result["error"] or "failed",
+                result=result.get("text", ""),
+                action_log=result.get("action_log", []),
+                files_changed=result.get("files_changed", []))
             self.store.add_message(
                 "system",
                 f"Task #{task_id} failed honestly: {result['error']}",
@@ -543,7 +576,12 @@ class DashboardApp:
             return updated
         text = result["text"] + result.get("warning", "")
         reasons = list(task.get("critical_reasons") or [])
-        for reason in classify_result_critical(result["text"]):
+        if result.get("critical"):
+            for reason in result.get("critical_reasons") or []:
+                if reason not in reasons:
+                    reasons.append(reason)
+        for reason in ([] if task.get("action_task")
+                       else classify_result_critical(result["text"])):
             # Only an explicit commitment to perform a critical
             # action stops for approval. Merely mentioning publish/
             # send in a plan or summary must not re-trigger the gate.
@@ -559,6 +597,8 @@ class DashboardApp:
             cached=bool(result.get("cached")),
             output_file=output_file,
             critical_reasons=reasons,
+            action_log=result.get("action_log", []),
+            files_changed=result.get("files_changed", []),
             next_step=("Waiting for operator approval. Approve records "
                        "the decision; this server still does not "
                        "execute the critical action itself."
@@ -577,6 +617,13 @@ class DashboardApp:
         return updated
 
     def _execute(self, task):
+        if task.get("action_task"):
+            env = agency.load_env(self.root) if self.env is None \
+                else self.env
+            return actions.run_action_task(
+                task["prompt"], agent_id=task["agent_id"],
+                root=self.root, workspace=self.workspace, env=env,
+                opener=self.opener, model_fn=self.action_model_fn)
         root = self.root
         config = agency.load_config(root)
         ts = agency.token_saving_cfg(config)
@@ -731,11 +778,14 @@ class DashboardApp:
             },
             "usage": usage_totals(self.root),
             "cache": cache_stats(self.root),
+            "workspace": str(self.workspace),
             "approval_rule": (
-                "Ordinary research/writing/planning runs automatically "
-                "to Done. Critical actions (change code/files/repos/"
-                "accounts, send/apply/publish/post, spend/pay, delete, "
-                "share personal data) prepare only and wait for "
+                "Agents act: build/fix/improve prompts edit files in "
+                "the workspace sandbox, run tests, and report the "
+                "diff automatically. Research/writing/planning also "
+                "runs to Done. Only critical work (delete, send/"
+                "apply/publish/post externally, pay, credentials, "
+                "git push, outside the workspace) waits for "
                 "Approve/Reject."),
         }
 
@@ -788,71 +838,95 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Agency System Dashboard</title>
 <style>
-:root{--bg:#10131a;--panel:#1a1f2b;--panel2:#222839;--text:#eef1f8;
---muted:#a7b0c4;--line:#333c55;--accent:#ffb454;--ok:#4ade80;
---work:#60a5fa;--wait:#facc15;--fail:#f87171;--idle:#8b94a9}
+:root{--bg:#0b1026;--panel:#171d38;--panel2:#20294a;--text:#f4f6ff;
+--muted:#b9c2e0;--line:#3b4775;--accent:#ff66c4;--ok:#34d399;
+--work:#38bdf8;--wait:#fbbf24;--fail:#fb7185;--idle:#94a3b8}
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,
-Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text)}
-header{padding:18px 20px 8px}h1{margin:0;font-size:26px}
-.sub{color:var(--muted);margin-top:4px;max-width:900px}
+Segoe UI,Roboto,sans-serif;color:var(--text);min-height:100vh;
+background:radial-gradient(900px 500px at 10% -10%,#4338ca55,transparent),
+radial-gradient(800px 480px at 95% 0,#db277755,transparent),
+radial-gradient(700px 500px at 50% 110%,#0ea5e955,transparent),
+linear-gradient(160deg,#0b1026,#141a38 55%,#1d1140)}
+header{padding:22px 20px 8px}h1{margin:0;font-size:30px;
+background:linear-gradient(90deg,#fbbf24,#f472b6,#a78bfa,#38bdf8,#34d399);
+-webkit-background-clip:text;background-clip:text;color:transparent}
+.sub{color:var(--muted);margin-top:6px;max-width:900px;line-height:1.5}
 main{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(320px,1fr);
 gap:16px;padding:16px 20px 28px}
 @media(max-width:900px){main{grid-template-columns:1fr}}
-.card{background:var(--panel);border:1px solid var(--line);
-border-radius:14px;padding:16px;margin-bottom:16px}
+.card{background:linear-gradient(180deg,#1c2447,#161d38);
+border:1px solid var(--line);border-radius:16px;padding:16px;
+margin-bottom:16px;box-shadow:0 10px 30px rgba(0,0,0,.35)}
 .card h2{margin:0 0 12px;font-size:18px}
 .stats{display:flex;flex-wrap:wrap;gap:10px}
-.stat{background:var(--panel2);border:1px solid var(--line);
-border-radius:10px;padding:10px 14px;min-width:110px}
-.stat b{display:block;font-size:20px}.stat span{color:var(--muted);
+.stat{border:1px solid var(--line);border-radius:12px;
+padding:10px 14px;min-width:110px;color:#fff;
+background:linear-gradient(135deg,#312e81,#1e3a8a)}
+.stat:nth-child(2){background:linear-gradient(135deg,#831843,#9d174d)}
+.stat:nth-child(3){background:linear-gradient(135deg,#134e4a,#0f766e)}
+.stat:nth-child(4){background:linear-gradient(135deg,#0c4a6e,#0369a1)}
+.stat:nth-child(5){background:linear-gradient(135deg,#713f12,#b45309)}
+.stat:nth-child(6){background:linear-gradient(135deg,#14532d,#15803d)}
+.stat:nth-child(7){background:linear-gradient(135deg,#881337,#be123c)}
+.stat b{display:block;font-size:20px}.stat span{color:#e0e7ff;
 font-size:12px;text-transform:uppercase;letter-spacing:.04em}
-textarea,select{width:100%;background:#0d1017;color:var(--text);
+textarea,select{width:100%;background:#0d1229;color:var(--text);
 border:1px solid var(--line);border-radius:10px;padding:10px;
 font:inherit}textarea{min-height:96px;resize:vertical}
+textarea:focus,select:focus{outline:2px solid #38bdf8;outline-offset:1px}
 .row{display:grid;grid-template-columns:1fr 1fr auto;gap:10px;
 margin-top:10px}@media(max-width:640px){.row{grid-template-columns:1fr}}
-button{background:var(--accent);color:#201503;border:0;border-radius:10px;
-padding:11px 18px;font-weight:700;cursor:pointer}
+button{background:linear-gradient(135deg,#f59e0b,#ec4899);color:#fff;
+border:0;border-radius:10px;padding:11px 18px;font-weight:700;
+cursor:pointer}button:hover{filter:brightness(1.12)}
 button.secondary{background:var(--panel2);color:var(--text);
-border:1px solid var(--line)}button.danger{background:#7f1d1d;color:#fff}
+border:1px solid var(--line)}button.danger{background:#be123c;color:#fff}
 button:disabled{opacity:.55;cursor:wait}
 .office{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));
-gap:12px}.room{background:linear-gradient(180deg,#232a3f,#1b2132);
-border:1px solid var(--line);border-radius:14px;padding:12px}
-.room h3{margin:0 0 10px;font-size:15px;color:var(--accent)}
-.desk{display:flex;gap:10px;background:rgba(255,255,255,.045);
-border:1px solid rgba(255,255,255,.08);border-radius:12px;
+gap:12px}.room{border:1px solid var(--line);border-top:5px solid #6366f1;
+border-radius:14px;padding:12px;
+background:linear-gradient(180deg,#232c56,#1a2145)}
+.room h3{margin:0 0 10px;font-size:15px;color:#fff}
+.desk{display:flex;gap:10px;background:rgba(255,255,255,.06);
+border:1px solid rgba(255,255,255,.12);border-radius:12px;
 padding:10px;margin-bottom:9px;cursor:pointer;text-align:left;width:100%;
 color:var(--text);font-weight:400}
+.desk:hover{background:rgba(255,255,255,.11)}
 .avatar{flex:0 0 42px;height:42px;border-radius:50%;display:grid;
-place-items:center;background:#39466b;font-weight:800}
+place-items:center;font-weight:800;color:#fff;
+background:linear-gradient(135deg,#6366f1,#ec4899)}
 .desk .name{font-weight:700}.desk .role,.desk .task{color:var(--muted);
 font-size:13px;margin-top:2px;overflow-wrap:anywhere}
-.pill{display:inline-block;border-radius:999px;padding:2px 8px;
+.pill{display:inline-block;border-radius:999px;padding:2px 9px;
 font-size:11px;font-weight:800;text-transform:uppercase;margin-top:5px}
-.idle{background:#2b3247;color:var(--idle)}.working{background:#17365f;
-color:var(--work)}.waiting{background:#4a3a05;color:var(--wait)}
-.done{background:#12351f;color:var(--ok)}.failed{background:#4a1414;
-color:var(--fail)}
+.idle{background:#334155;color:#cbd5e1}.working{background:#075985;
+color:#e0f2fe}.waiting{background:#92400e;color:#fef3c7}
+.done{background:#166534;color:#dcfce7}.failed{background:#9f1239;
+color:#ffe4e6}
 .chat{display:flex;flex-direction:column;gap:9px;max-height:560px;
 overflow:auto}.msg{border-radius:12px;padding:10px 12px;
 background:var(--panel2);white-space:pre-wrap;overflow-wrap:anywhere}
-.msg.operator{background:#3a2c10}.msg.agent{background:#15301f}
-.msg .who{font-size:11px;text-transform:uppercase;color:var(--muted);
+.msg.operator{background:linear-gradient(135deg,#713f12,#7c2d12)}
+.msg.agent{background:linear-gradient(135deg,#14532d,#134e4a)}
+.msg .who{font-size:11px;text-transform:uppercase;color:#dbeafe;
 font-weight:800;margin-bottom:4px}
-.task{border:1px solid var(--line);border-radius:12px;padding:11px;
-margin-bottom:10px;background:var(--panel2)}
-.task .meta{color:var(--muted);font-size:13px}
+.task{border:1px solid var(--line);border-left:5px solid #6366f1;
+border-radius:12px;padding:11px;margin-bottom:10px;background:var(--panel2)}
+.task .meta{color:var(--muted);font-size:13px;margin-top:3px}
+.task details{margin-top:8px}.task summary{cursor:pointer;
+color:#7dd3fc;font-weight:700;font-size:13px}
+.actionlog{margin:8px 0 0;padding-left:18px;color:#dbeafe;
+font-size:13px;line-height:1.55;overflow-wrap:anywhere}
 .actions{display:flex;gap:8px;margin-top:9px}
 .file{display:flex;justify-content:space-between;gap:10px;width:100%;
 text-align:left;background:var(--panel2);color:var(--text);
 border:1px solid var(--line);margin-bottom:8px;font-weight:500}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1017;
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1229;
 border:1px solid var(--line);border-radius:10px;padding:12px;
 max-height:420px;overflow:auto}
 .small{color:var(--muted);font-size:13px;line-height:1.5}
 .provider{display:flex;justify-content:space-between;gap:8px;
-padding:6px 0;border-bottom:1px solid rgba(255,255,255,.06)}
+padding:6px 0;border-bottom:1px solid rgba(255,255,255,.08)}
 </style>
 </head>
 <body>
@@ -865,7 +939,7 @@ padding:6px 0;border-bottom:1px solid rgba(255,255,255,.06)}
 <div class="card"><h2>Dashboard</h2><div class="stats" id="stats"></div>
 <p class="small" id="usage"></p></div>
 <div class="card"><h2>Prompt control</h2>
-<textarea id="prompt" placeholder="Tell the team what to do. Ordinary research, writing and planning runs automatically. Critical actions stop for your approval."></textarea>
+<textarea id="prompt" placeholder="Tell the team what to do. Build/fix/improve prompts ACT: agents edit files in the sandbox, run tests, report the diff. Critical external actions stop for your approval."></textarea>
 <div class="row">
 <select id="agent" aria-label="Agent"></select>
 <select id="pack" aria-label="Pack"></select>
@@ -923,8 +997,16 @@ const none=el("option","","No pack");none.value="";packSel.append(none);
 state.packs.forEach(p=>{const o=el("option","",p.name+(p.enabled?" (enabled)":""));
 o.value=p.id;packSel.append(o)});packSel.value=oldPack;
 const office=$("office");office.replaceChildren();
-state.departments.forEach(dept=>{const room=el("div","room");
-room.append(el("h3","",dept));
+const palette=[["#6366f1","#ec4899"],["#0ea5e9","#22d3ee"],
+["#f59e0b","#ef4444"],["#10b981","#84cc16"],["#8b5cf6","#d946ef"],
+["#f43f5e","#fb923c"],["#14b8a6","#38bdf8"],["#eab308","#f97316"],
+["#3b82f6","#8b5cf6"],["#ec4899","#f43f5e"]];
+state.departments.forEach((dept,di)=>{const room=el("div","room");
+const cols=palette[di%palette.length];
+room.style.borderTopColor=cols[0];
+room.style.background="linear-gradient(180deg,"+cols[0]+"33,#1a2145 55%)";
+const heading=el("h3","",dept);heading.style.color="#fff";
+room.append(heading);
 state.agents.filter(a=>a.department===dept).forEach(a=>{
 const desk=el("button","desk");desk.type="button";
 desk.title="Select "+a.id;
@@ -936,7 +1018,9 @@ el("div","role",a.role||a.name));
 if(a.current_task)body.append(el("div","task","Now: #"+a.current_task.id+
 " "+a.current_task.prompt));
 body.append(el("span","pill "+statusClass(a.status),a.status));
-desk.append(el("div","avatar",initials),body);room.append(desk)});
+const avatar=el("div","avatar",initials);
+avatar.style.background="linear-gradient(135deg,"+cols[0]+","+cols[1]+")";
+desk.append(avatar,body);room.append(desk)});
 office.append(room)});
 const chat=$("chat");chat.replaceChildren();
 if(!state.messages.length)chat.append(el("div","small","No messages yet. Send a prompt to start the team."));
@@ -954,6 +1038,14 @@ el("div","meta",(t.pack?"Pack "+t.pack+" · ":"")+
 (t.critical?"Critical: "+t.critical_reasons.join(", "):"Automatic")+
 (t.provider?" · "+t.provider+" "+t.model:"")+
 (t.output_file?" · "+t.output_file:"")));
+if(t.action_task)d.append(el("div","meta","Action task"+
+(t.files_changed&&t.files_changed.length?" · changed: "+
+t.files_changed.join(", "):"")));
+if(t.action_log&&t.action_log.length){const det=el("details");
+det.append(el("summary","","Action log ("+t.action_log.length+")"));
+const ul=el("ul","actionlog");
+t.action_log.forEach(entry=>ul.append(el("li","",entry)));
+det.append(ul);d.append(det)}
 if(t.error)d.append(el("div","meta","Error: "+t.error));
 if(t.next_step)d.append(el("div","meta",t.next_step));
 if(t.status==="waiting_approval"){const actions=el("div","actions");
@@ -1096,12 +1188,14 @@ def cmd_serve(args, root):
               "Anyone who can reach this address can submit prompts "
               "that spend your provider quota. There is no login.",
               file=sys.stderr)
-    app = DashboardApp(root)
+    app = DashboardApp(root, workspace=getattr(args, 'workspace', None))
     server = create_server(app, host=host, port=args.port)
     app.start()
     print(f"Agency System dashboard: http://{host}:{args.port}/")
-    print("Agents run automatically. Critical actions stop for "
-          "Approve/Reject in the dashboard. Ctrl+C stops the server.")
+    print(f"Action sandbox workspace: {app.workspace}")
+    print("Agents act automatically in the sandbox and run tests. "
+          "Critical actions stop for Approve/Reject. "
+          "Ctrl+C stops the server.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

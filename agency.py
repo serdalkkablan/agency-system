@@ -1062,6 +1062,10 @@ def call_provider(name, provider_cfg, api_key, prompt, timeout=60, opener=None,
         payload_body["max_tokens"] = int(max_tokens)
     if temperature is not None:
         payload_body["temperature"] = temperature
+    if "gpt-oss" in payload_body["model"]:
+        # Reasoning models can spend the whole cap thinking and return
+        # empty content; low effort keeps answers coming.
+        payload_body["reasoning_effort"] = "low"
     body = json.dumps(payload_body).encode("utf-8")
     headers = {"Content-Type": "application/json",
                "User-Agent": "agency-system/1.0"}
@@ -1086,6 +1090,19 @@ def call_provider(name, provider_cfg, api_key, prompt, timeout=60, opener=None,
                 exc.headers.get("Retry-After") if exc.headers else None)
         except Exception:
             retry_after = None
+        if exc.code == 413 or "request too large" in lowered \
+                or "payload too large" in lowered \
+                or "context length" in lowered \
+                or "maximum context" in lowered:
+            # Not a config or quota problem: the prompt itself is
+            # too big for this provider/model. Callers may retry
+            # once with a smaller context; never bench the provider.
+            raise ProviderError(
+                name,
+                "context too large (HTTP %d): prompt exceeds "
+                "provider limit" % exc.code,
+                category="context_too_large", status=exc.code,
+                cooldown_seconds=0) from None
         if exc.code == 429 or "rate limit" in lowered or "quota" in lowered:
             raise ProviderError(
                 name, "rate-limit/quota (HTTP %d)" % exc.code,
@@ -1184,7 +1201,7 @@ def cooldown_seconds_for(exc, provider_cfg, config):
         return cooldowns.get("payment_minutes",
                              config.get("cooldown_minutes", 60)) * 60
     if exc.category in ("config", "empty", "refusal", "truncated", "shape",
-                        "http"):
+                        "http", "context_too_large"):
         # A 404 model name or one odd response must not bench a
         # provider for an hour; fixing config should work at once.
         return 0
@@ -1515,8 +1532,15 @@ def _execute_run_result(root, config, ts, saving, label, agent, tier,
             max_tokens=max_tokens, messages=messages,
             temperature=temperature, on_attempt=on_attempt, opener=opener)
     except RuntimeError as exc:
+        categories = [a.get("category") for a in attempts
+                      if a.get("failed") and a.get("category")]
         return {"ok": False, "text": "", "warning": "", "provider": "",
-                "model": "", "cached": False, "error": str(exc)}
+                "model": "", "cached": False, "error": str(exc),
+                "error_category": ("context_too_large"
+                                   if "context_too_large" in categories
+                                   else (categories[-1]
+                                         if categories else None)),
+                "error_categories": categories}
 
     success = next((a for a in reversed(attempts) if not a["failed"]), {})
     usage = success.get("usage") or {}
@@ -1892,6 +1916,19 @@ def main(argv=None, root=ROOT):
                          help="Dashboard port, default 8765")
     p_serve.add_argument("--host", default="127.0.0.1",
                          help="Bind host, default 127.0.0.1 (localhost)")
+    p_serve.add_argument("--workspace",
+                         help="Sandbox root agents may edit "
+                              "(default: this folder, self-improvement)")
+
+    p_act = sub.add_parser(
+        "act", help="Agent acts in the sandbox: edits files, runs tests")
+    p_act.add_argument("--agent", default="C1",
+                       help="Agent id, default C1")
+    p_act.add_argument("--input", required=True,
+                       help="What to build/fix/improve")
+    p_act.add_argument("--workspace",
+                       help="Sandbox root (default: this folder)")
+    p_act.add_argument("--provider", help="Use only this provider")
 
     args = parser.parse_args(argv)
     if args.command == "setup":
@@ -1913,6 +1950,18 @@ def main(argv=None, root=ROOT):
     if args.command == "serve":
         import dashboard
         return dashboard.cmd_serve(args, root)
+    if args.command == "act":
+        import actions
+        result = actions.run_action_task(
+            args.input, agent_id=args.agent, root=root,
+            workspace=args.workspace, provider=args.provider)
+        print(result["text"])
+        if result.get("provider"):
+            print(f"\n[Acted via {result['provider']} "
+                  f"\u00b7 {result.get('model', '')}]")
+        if result.get("critical"):
+            return 2
+        return 0 if result.get("ok") else 1
     return 1
 
 
