@@ -1,0 +1,51 @@
+{
+    "cooldown_minutes": 60,
+    "enabled_packs": [],
+    "provider_order": [
+        "groq",
+        "openrouter",
+        "gemini",
+        "cerebras",
+        "mistral",
+        "deepseek",
+        "openai"
+    ],
+    "providers": {
+        "cerebras": {
+            "base_url": "https://api.cerebras.ai/v1",
+            "env_key": "CEREBRAS_API_KEY",
+            "model": "llama-3.3-70b"
+        },
+        "deepseek": {
+            "base_url": "https://api.deepseek.com/v1",
+            "env_key": "DEEPSEEK_API_KEY",
+            "model": "deepseek-chat"
+        },
+        "gemini": {
+            "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+            "env_key": "GEMINI_API_KEY",
+            "model": "gemini-2.5-flash"
+        },
+        "groq": {
+            "base_url": "https://api.groq.com/openai/v1",
+            "env_key": "GROQ_API_KEY",
+            "model": "openai/gpt-oss-120b"
+        },
+        "mistral": {
+            "base_url": "https://api.mistral.ai/v1",
+            "env_key": "MISTRAL_API_KEY",
+            "model": "mistral-small-latest"
+        },
+        "openai": {
+            "base_url": "https://api.openai.com/v1",
+            "env_key": "OPENAI_API_KEY",
+            "model": "gpt-4o-mini"
+        },
+        "openrouter": {
+            "base_url": "https://openrouter.ai/api/v1",
+            "env_key": "OPENROUTER_API_KEY",
+            "model": "openrouter/free"
+        }
+    },
+    "timeout_seconds": 60
+}

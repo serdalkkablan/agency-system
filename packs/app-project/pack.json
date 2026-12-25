@@ -1,0 +1,31 @@
+{
+    "agents": [
+        "P1",
+        "C1",
+        "C2",
+        "R1",
+        "W1",
+        "X1",
+        "U2",
+        "D2"
+    ],
+    "departments": [
+        "Planning",
+        "Coding",
+        "Research",
+        "Writing",
+        "Security",
+        "Support",
+        "Data"
+    ],
+    "description": "Plan, review, research, write, and audit an app or product project.",
+    "name": "App project",
+    "starter_tasks": [
+        "Break the next release into tasks with done-when checks (P1)",
+        "Scan competitors and verify claims on official pages (R1)",
+        "Review the open pull request, changed files only (C2)",
+        "Draft store listing copy from the real feature list (W1)",
+        "Audit the repo for leaked secrets and risky dependencies (X1)",
+        "Triage the latest user feedback batch (U2)"
+    ]
+}

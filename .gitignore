@@ -1,0 +1,4 @@
+.env
+.agency-state.json
+__pycache__/
+*.pyc

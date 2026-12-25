@@ -1,0 +1,23 @@
+{
+    "agents": [
+        "R2",
+        "W2",
+        "O1",
+        "L1",
+        "L2"
+    ],
+    "departments": [
+        "Research",
+        "Writing",
+        "Operations",
+        "Personal work"
+    ],
+    "description": "Find and verify listings, prepare application drafts, track applications. Sending always needs human approval.",
+    "name": "Job search",
+    "starter_tasks": [
+        "Research live listings and verify each on the official page (R2)",
+        "Draft a cover letter for one listing from supplied experience (W2)",
+        "Prepare the application pack checklist from official requirements (L2)",
+        "Update the application tracker from new events with sources (O1)"
+    ]
+}

@@ -1,0 +1,13 @@
+{
+    "agents": [
+        "R1"
+    ],
+    "departments": [
+        "Research"
+    ],
+    "description": "One line: what this pack does.",
+    "name": "My pack",
+    "starter_tasks": [
+        "First starter task, naming the agent id in brackets (R1)"
+    ]
+}
