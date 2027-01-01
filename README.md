@@ -1,4 +1,12 @@
-# Agency System
+<p align="center"><img src="docs/banner.svg" alt="Agency System" width="100%"></p>
+
+<p align="center">
+<a href="https://github.com/serdalkkablan/agency-system/stargazers"><img src="https://img.shields.io/github/stars/serdalkkablan/agency-system?style=social" alt="Stars"></a>
+<img src="https://img.shields.io/badge/python-3.10%2B-blue" alt="Python 3.10+">
+<img src="https://img.shields.io/badge/tests-81%20passing-brightgreen" alt="81 tests passing">
+<img src="https://img.shields.io/badge/dependencies-none-orange" alt="No dependencies">
+<img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="MIT">
+</p>
 
 I wanted a small team of AI agents I could see and control from one
 page, without paying for models. This is that. Twenty agents in ten
@@ -6,12 +14,16 @@ departments sit at desks in a local dashboard. You type a prompt,
 pick an agent or leave it on Auto, and the work runs on free model
 tiers. When one provider hits its limit, the next one answers.
 
-![Python 3](https://img.shields.io/badge/python-3.10%2B-blue)
-![Tests](https://img.shields.io/badge/tests-81%20passing-brightgreen)
-![License](https://img.shields.io/badge/license-MIT-lightgrey)
-![Dependencies](https://img.shields.io/badge/dependencies-none-orange)
+- **See the team.** Agents sit at desks, type when they work, raise a
+  hand when they need your approval.
+- **Free first.** Groq, OpenRouter, Gemini, Cerebras and Mistral free
+  tiers, with automatic switching when a limit hits. Local models
+  work too.
+- **Agents act, with a gate.** Build and fix prompts edit files in a
+  sandbox and keep the change only if tests pass. Deleting, sending,
+  paying and pushing always stop for your approval.
+- **Nothing to install.** Python standard library only.
 
-Python standard library only. Nothing to pip install.
 
 ## Run it
 
