@@ -184,3 +184,12 @@ python -m unittest discover -s tests
 ## License
 
 MIT.
+
+## Contributing
+
+Issues and small pull requests are welcome. Run the tests before
+opening one:
+
+```bash
+python -m unittest discover -s tests
+```
