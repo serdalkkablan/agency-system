@@ -132,3 +132,7 @@ standard library only.
   time. Results are leads; verify claims on official pages.
 - Some sites block automated fetching. Blocked pages are skipped
   and reported, never reconstructed from imagination.
+
+## Unreleased
+
+- README banner, badges and a short feature list.
