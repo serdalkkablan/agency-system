@@ -14,6 +14,8 @@ departments sit at desks in a local dashboard. You type a prompt,
 pick an agent or leave it on Auto, and the work runs on free model
 tiers. When one provider hits its limit, the next one answers.
 
+<p align="center"><img src="docs/dashboard.svg" alt="Agency System dashboard, twenty agents in ten departments" width="100%"></p>
+
 - **See the team.** Agents sit at desks, type when they work, raise a
   hand when they need your approval.
 - **Free first.** Groq, OpenRouter, Gemini, Cerebras and Mistral free
